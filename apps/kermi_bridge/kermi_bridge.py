@@ -540,7 +540,10 @@ class KermiBridge(MQTTMixin, hass.Hass):
             return
 
         self._consecutive_failures = 0
+        control = await self._read_control()
         self._publish_sensors(sensors)
+        self._publish_control(control)
+        self._check_drift(sensors, control)
         self._set_bridge_status("ok")
 
     def _set_bridge_status(self, state: str) -> None:
@@ -566,6 +569,58 @@ class KermiBridge(MQTTMixin, hass.Hass):
             self._mqtt_publish_sensors(sensors)
         else:
             self._set_state_publish_sensors(sensors)
+
+    async def _read_control(self) -> dict[str, Any]:
+        """Separate control ReadValues (spec §4.3 item 1): a failure here never affects the main feed."""
+        try:
+            raw = await self._client.read_control()
+        except KermiError as exc:
+            if not self._control_read_failed:
+                self.log(f"KermiBridge control read failed: {exc} — control entities not refreshed", level="WARNING")
+            self._control_read_failed = True
+            return {}
+        if self._control_read_failed:
+            self.log("KermiBridge control read recovered", level="INFO")
+            self._control_read_failed = False
+        control: dict[str, Any] = {}
+        for key in _CONTROL_KEYS:
+            dp_key, norm = _VERIFY_READ[key]
+            if raw.get(dp_key) is None:
+                continue
+            try:
+                control[key] = norm(raw[dp_key])
+            except (TypeError, ValueError):
+                continue
+        return control
+
+    def _publish_control(self, control: dict[str, Any]) -> None:
+        """Publish device truth for the control entities; keys with a verify in flight are left alone."""
+        if not self._mqtt_enabled:
+            return
+        for circuit in self._circuits:
+            key = f"heating_curve_shift_{circuit.lower()}"
+            if key in control and not self._verifier.is_busy(key):
+                self._mqtt_set_sensor(f"kermi_{key}", control[key])
+        if "dhw_setpoint" in control and not self._verifier.is_busy("dhw_setpoint"):
+            self._mqtt_set_sensor("kermi_dhw_setpoint", control["dhw_setpoint"])
+        if "quiet_mode" in control and not self._verifier.is_busy("quiet_mode"):
+            self._mqtt_set_sensor_raw("kermi_quiet_mode", "ON" if control["quiet_mode"] else "OFF")
+
+    def _check_drift(self, sensors: KermiSensors, control: dict[str, Any]) -> None:
+        """Spec §1 'drift after ok': a settled record whose device value changed becomes `overridden`."""
+        observed: dict[str, Any] = dict(control)
+        for circuit, mode in (
+            ("mk1", sensors.energy_mode_mk1),
+            ("mk2", sensors.energy_mode_mk2),
+            ("hk", sensors.energy_mode_hk),
+        ):
+            if mode is not None:
+                observed[f"energy_mode_{circuit}"] = mode.name
+        for wez_n, mode in ((1, sensors.wez1_betriebsart), (2, sensors.wez2_betriebsart)):
+            if mode is not None:
+                observed[f"wez_mode_{wez_n}"] = mode.name
+        for key, value in observed.items():
+            self._verifier.check_drift(key, value, _MATCHERS.get(key, operator.eq))
 
     def _mqtt_publish_sensors(self, sensors: KermiSensors) -> None:
         self._mqtt_publish_availability("online")
@@ -645,6 +700,8 @@ class KermiBridge(MQTTMixin, hass.Hass):
             ("hk", sensors.energy_mode_hk),
         ]:
             uid = f"kermi_energy_mode_{circuit}"
+            if self._verifier.is_busy(f"energy_mode_{circuit}"):
+                continue  # a verify is in flight / just written: do not echo the old value
             if mode is None:
                 self._mqtt_set_sensor_raw(uid, "unavailable")
             else:
@@ -654,6 +711,8 @@ class KermiBridge(MQTTMixin, hass.Hass):
         # WEZ Betriebsart selects
         for wez_n, mode in [(1, sensors.wez1_betriebsart), (2, sensors.wez2_betriebsart)]:
             uid = f"kermi_wez{wez_n}_betriebsart"
+            if self._verifier.is_busy(f"wez_mode_{wez_n}"):
+                continue
             if mode is None:
                 self._mqtt_set_sensor_raw(uid, "unavailable")
             else:
@@ -731,11 +790,13 @@ class KermiBridge(MQTTMixin, hass.Hass):
         )
 
         # Energy mode sensors
-        for entity_id, mode in [
-            ("sensor.kermi_energy_mode_mk1", sensors.energy_mode_mk1),
-            ("sensor.kermi_energy_mode_mk2", sensors.energy_mode_mk2),
-            ("sensor.kermi_energy_mode_hk", sensors.energy_mode_hk),
+        for key, entity_id, mode in [
+            ("energy_mode_mk1", "sensor.kermi_energy_mode_mk1", sensors.energy_mode_mk1),
+            ("energy_mode_mk2", "sensor.kermi_energy_mode_mk2", sensors.energy_mode_mk2),
+            ("energy_mode_hk", "sensor.kermi_energy_mode_hk", sensors.energy_mode_hk),
         ]:
+            if self._verifier.is_busy(key):
+                continue
             if mode is None:
                 self.set_state(
                     entity_id,
@@ -746,10 +807,12 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 self.set_state(entity_id, state=mode.name, attributes={"mode_int": int(mode)})
 
         # WEZ Betriebsart sensors
-        for entity_id, mode in [
-            ("sensor.kermi_wez1_betriebsart", sensors.wez1_betriebsart),
-            ("sensor.kermi_wez2_betriebsart", sensors.wez2_betriebsart),
+        for key, entity_id, mode in [
+            ("wez_mode_1", "sensor.kermi_wez1_betriebsart", sensors.wez1_betriebsart),
+            ("wez_mode_2", "sensor.kermi_wez2_betriebsart", sensors.wez2_betriebsart),
         ]:
+            if self._verifier.is_busy(key):
+                continue
             if mode is None:
                 self.set_state(
                     entity_id,
