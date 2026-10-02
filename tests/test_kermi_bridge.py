@@ -1208,3 +1208,208 @@ class TestReadCanonical:
         assert asyncio.run(bridge._read_canonical("dhw_setpoint")) is None
         mock_client.read_values.return_value = {"energy_mode_mk1": 99}
         assert asyncio.run(bridge._read_canonical("energy_mode_mk1")) is None
+
+
+# ── Write paths with readback (Plan 3 Task 4) ─────────────────────────────────
+
+
+async def _instant_sleep(_s):
+    await asyncio.sleep(0)
+
+
+class _DeviceState:
+    """Scripted control state behind mock_client: writes update it, read_values reads it."""
+
+    def __init__(self, mock_client, **initial):
+        self.values = {"dhw_setpoint": 25.0, "quiet_mode": False, "heating_curve_shift_mk1": 0,
+                       "heating_curve_shift_mk2": 0, "energy_mode_mk1": 2, "energy_mode_mk2": 2,
+                       "wez1_betriebsart": 0, **initial}  # fmt: skip
+        self.ignore: dict[str, int] = {}
+        mock_client.read_values.side_effect = self._read
+
+        # AsyncMock only awaits an *async* side_effect, so these must be coroutine functions.
+        async def _dhw(temp):
+            await self._write("dhw_setpoint", float(temp))
+
+        async def _quiet(enabled):
+            await self._write("quiet_mode", bool(enabled))
+
+        async def _wez(wez, mode):
+            await self._write(f"wez{wez}_betriebsart", int(mode))
+
+        mock_client.set_dhw_setpoint.side_effect = _dhw
+        mock_client.set_quiet_mode.side_effect = _quiet
+        mock_client.set_wez_mode.side_effect = _wez
+
+        async def _curve(shift, circuits=None):
+            for c in circuits or ["MK1", "MK2"]:
+                await self._write(f"heating_curve_shift_{c.lower()}", int(shift))
+
+        async def _mode(mode, circuits=None):
+            for c in circuits or ["MK1", "MK2"]:
+                await self._write(f"energy_mode_{c.lower()}", int(mode))
+
+        mock_client.set_heating_curve_shift.side_effect = _curve
+        mock_client.set_energy_mode.side_effect = _mode
+
+    async def _read(self, keys):
+        return {k: self.values[k] for k in keys if k in self.values}
+
+    async def _write(self, dp, value):
+        if self.ignore.get(dp, 0) > 0:
+            self.ignore[dp] -= 1
+            return
+        self.values[dp] = value
+
+
+def _records(b):
+    return b._verifier.snapshot()["records"]
+
+
+class TestWritePathsVerified:
+    def _go(self, b, coro_fn):
+        async def _scenario():
+            b._verifier._sleep = _instant_sleep
+            await coro_fn()
+            await b._verifier.wait_idle()
+
+        asyncio.run(_scenario())
+
+    def test_dhw_setpoint_ok(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, lambda: bridge._do_set_dhw_setpoint(45.0))
+        rec = _records(bridge)["dhw_setpoint"]
+        assert rec["state"] == "ok" and rec["expected"] == 45.0 and rec["prior"] == 25.0
+
+    def test_dhw_setpoint_clamped_at_60(self, bridge, mock_client):
+        dev = _DeviceState(mock_client)
+        orig = mock_client.set_dhw_setpoint.side_effect
+
+        async def _clamped(t):
+            await orig(min(t, 60.0))
+
+        mock_client.set_dhw_setpoint.side_effect = _clamped
+        self._go(bridge, lambda: bridge._do_set_dhw_setpoint(65.0))
+        assert _records(bridge)["dhw_setpoint"]["state"] == "ok_clamped"
+        assert dev.values["dhw_setpoint"] == 60.0
+
+    def test_quiet_mode_no_effect_retried_once_then_ok(self, bridge, mock_client):
+        dev = _DeviceState(mock_client)
+        dev.ignore["quiet_mode"] = 1
+        self._go(bridge, lambda: bridge._do_set_quiet_mode(True))
+        rec = _records(bridge)["quiet_mode"]
+        assert rec["state"] == "ok" and rec["attempts"] == 2
+        assert mock_client.set_quiet_mode.await_count == 2
+
+    def test_wez_mode_failed_after_retry(self, bridge, mock_client):
+        dev = _DeviceState(mock_client)
+        dev.ignore["wez1_betriebsart"] = 9
+        self._go(bridge, lambda: bridge._do_set_wez_mode(1, WezMode.BOTH))
+        rec = _records(bridge)["wez_mode_1"]
+        assert rec["state"] == "failed" and rec["attempts"] == 2 and rec["expected"] == "BOTH"
+        assert mock_client.set_wez_mode.await_count == 2
+        assert bridge._verifier.snapshot()["failures_24h"] == 1
+
+    def test_energy_mode_multi_circuit_single_write_one_key_per_circuit(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, lambda: bridge._do_set_energy_mode(EnergyMode.COMFORT, ["MK1", "MK2"]))
+        recs = _records(bridge)
+        assert recs["energy_mode_mk1"]["state"] == "ok" and recs["energy_mode_mk2"]["state"] == "ok"
+        mock_client.set_energy_mode.assert_awaited_once_with(EnergyMode.COMFORT, ["MK1", "MK2"])
+
+    def test_energy_mode_retry_writes_only_the_circuit_that_failed(self, bridge, mock_client):
+        dev = _DeviceState(mock_client)
+        dev.ignore["energy_mode_mk2"] = 1
+        self._go(bridge, lambda: bridge._do_set_energy_mode(EnergyMode.ECO, ["MK1", "MK2"]))
+        assert _records(bridge)["energy_mode_mk2"]["attempts"] == 2
+        assert _records(bridge)["energy_mode_mk1"]["attempts"] == 1
+        calls = [c.args for c in mock_client.set_energy_mode.await_args_list]
+        assert calls == [(EnergyMode.ECO, ["MK1", "MK2"]), (EnergyMode.ECO, ["MK2"])]
+
+    def test_curve_shift_accepts_a_single_circuit_string(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, "mk1"))
+        mock_client.set_heating_curve_shift.assert_awaited_once_with(2, ["MK1"])
+        assert _records(bridge)["heating_curve_shift_mk1"]["state"] == "ok"
+
+    def test_curve_shift_default_circuits_pass_none_to_the_client(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, None))
+        mock_client.set_heating_curve_shift.assert_awaited_once_with(2, None)
+        assert set(_records(bridge)) == {"heating_curve_shift_mk1", "heating_curve_shift_mk2"}
+
+    def test_write_error_logs_the_old_message_and_records_failed(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        mock_client.set_dhw_setpoint.side_effect = KermiError("nope")
+        self._go(bridge, lambda: bridge._do_set_dhw_setpoint(45.0))
+        assert any("[ERROR]" in line and "set_dhw_setpoint failed" in line for line in bridge._log_output)
+        assert _records(bridge)["dhw_setpoint"]["state"] == "failed"
+
+    def test_unknown_circuit_is_rejected_before_any_write(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, lambda: bridge._do_set_energy_mode(EnergyMode.ECO, ["XX"]))
+        mock_client.set_energy_mode.assert_not_awaited()
+        assert any("[ERROR]" in line and "XX" in line for line in bridge._log_output)
+        assert _records(bridge) == {}
+
+
+class TestEchoAndReadback:
+    def test_optimistic_echo_then_readback_overwrite_in_mqtt_mode(self, mqtt_bridge, mock_client):
+        dev = _DeviceState(mock_client)
+        dev.ignore["dhw_setpoint"] = 5  # device never applies it: readback shows the old value 25.0
+
+        async def _scenario():
+            mqtt_bridge._verifier._sleep = _instant_sleep
+            await mqtt_bridge._do_set_dhw_setpoint(45.0)
+            await mqtt_bridge._verifier.wait_idle()
+
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(_scenario())
+        topic = "homeassistant/energy_manager/kermi_bridge/sensor/kermi_dhw_setpoint/state"
+        payloads = [c["payload"] for c in mqtt_bridge.call_service_calls if c.get("topic") == topic]
+        assert payloads[0] == "45.0" and payloads[-1] == "25.0"  # echo first, device truth last
+
+    def test_no_mqtt_echo_in_legacy_mode(self, bridge, mock_client):
+        _DeviceState(mock_client)
+
+        async def _scenario():
+            bridge._verifier._sleep = _instant_sleep
+            await bridge._do_set_quiet_mode(True)
+            await bridge._verifier.wait_idle()
+
+        asyncio.run(_scenario())
+        assert not [c for c in bridge.call_service_calls if c.get("service") == "mqtt/publish"]
+
+
+class TestLegacyServicesRouteThroughVerifier:
+    def _go(self, b, coro):
+        async def _scenario():
+            b._verifier._sleep = _instant_sleep
+            await coro
+            await b._verifier.wait_idle()
+
+        asyncio.run(_scenario())
+
+    def test_svc_set_dhw_setpoint_is_verified(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, bridge._svc_set_dhw_setpoint(None, None, None, {"temperature": 50.0}))
+        assert _records(bridge)["dhw_setpoint"]["state"] == "ok"
+
+    def test_svc_set_energy_mode_is_verified(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, bridge._svc_set_energy_mode(None, None, None, {"mode": "COMFORT"}))
+        assert _records(bridge)["energy_mode_mk1"]["state"] == "ok"
+
+    def test_svc_set_quiet_mode_wez_and_curve_are_verified(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._go(bridge, bridge._svc_set_quiet_mode(None, None, None, {"enabled": True}))
+        self._go(bridge, bridge._svc_set_wez_mode(None, None, None, {"wez": 1, "mode": "HP_ONLY"}))
+        self._go(bridge, bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 1}))
+        recs = _records(bridge)
+        assert recs["quiet_mode"]["state"] == "ok" and recs["wez_mode_1"]["state"] == "ok"
+        assert recs["heating_curve_shift_mk1"]["state"] == "ok"
+
+    def test_oneshot_services_are_not_verified(self, bridge, mock_client):
+        asyncio.run(bridge._svc_set_dhw_oneshot_setpoint(None, None, None, {"temperature": 50.0}))
+        asyncio.run(bridge._svc_trigger_dhw_oneshot(None, None, None, {}))
+        assert _records(bridge) == {}

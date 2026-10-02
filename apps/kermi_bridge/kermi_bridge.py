@@ -802,6 +802,32 @@ class KermiBridge(MQTTMixin, hass.Hass):
             {"schema": snapshot["schema"], "records": snapshot["records"], "last_failure": snapshot["last_failure"]},
         )
 
+    def _logged(self, label: str, fn: Callable[[], Any]) -> Callable[[], Any]:
+        """Wrap a client write so a failure still logs the familiar per-attempt ERROR line, then re-raises."""
+
+        async def _write() -> None:
+            try:
+                await fn()
+            except Exception as exc:
+                self.log(f"{label} failed: {exc}", level="ERROR")
+                raise
+
+        return _write
+
+    def _echo_number(self, uid: str, value: Any) -> None:
+        if self._mqtt_enabled:
+            self._mqtt_set_sensor(uid, value)
+
+    def _echo_raw(self, uid: str, value_str: str) -> None:
+        if self._mqtt_enabled:
+            self._mqtt_set_sensor_raw(uid, value_str)
+
+    def _valid_circuits(self, label: str, circuits: list[str]) -> bool:
+        bad = [c for c in circuits if c.upper() not in ("MK1", "MK2", "HK")]
+        if bad:
+            self.log(f"{label}: unknown circuits {bad}", level="ERROR")
+        return not bad
+
     # ── MQTT command handlers ──────────────────────────────────────────────────
 
     def _cmd_allowed(self, key: str, cooldown_s: float = 5.0) -> bool:
@@ -824,10 +850,20 @@ class KermiBridge(MQTTMixin, hass.Hass):
         asyncio.run_coroutine_threadsafe(self._do_set_energy_mode(mode, [circuit.upper()]), self._loop)
 
     async def _do_set_energy_mode(self, mode: EnergyMode, circuits: list[str]) -> None:
-        try:
-            await self._client.set_energy_mode(mode, circuits)
-        except Exception as exc:
-            self.log(f"set_energy_mode failed: {exc}", level="ERROR")
+        if not self._valid_circuits("set_energy_mode", circuits):
+            return
+        items = [
+            self._verify_item(
+                f"energy_mode_{c.lower()}",
+                mode.name,
+                mode.name,
+                retry_write_fn=self._logged("set_energy_mode", lambda c=c: self._client.set_energy_mode(mode, [c])),
+            )
+            for c in circuits
+        ]
+        await self._verifier.write_and_verify(
+            items, self._logged("set_energy_mode", lambda: self._client.set_energy_mode(mode, circuits))
+        )
 
     def _on_cmd_wez_mode(self, wez: int, data: dict) -> None:
         payload = str(data.get("payload", "")).upper()
@@ -840,10 +876,10 @@ class KermiBridge(MQTTMixin, hass.Hass):
         asyncio.run_coroutine_threadsafe(self._do_set_wez_mode(wez, mode), self._loop)
 
     async def _do_set_wez_mode(self, wez: int, mode: WezMode) -> None:
-        try:
-            await self._client.set_wez_mode(wez, mode)
-        except Exception as exc:
-            self.log(f"set_wez_mode WEZ{wez} failed: {exc}", level="ERROR")
+        item = self._verify_item(f"wez_mode_{wez}", mode.name, mode.name)
+        await self._verifier.write_and_verify(
+            [item], self._logged(f"set_wez_mode WEZ{wez}", lambda: self._client.set_wez_mode(wez, mode))
+        )
 
     def _on_cmd_dhw_setpoint(self, data: dict) -> None:
         payload = data.get("payload", "")
@@ -860,12 +896,17 @@ class KermiBridge(MQTTMixin, hass.Hass):
         asyncio.run_coroutine_threadsafe(self._do_set_dhw_setpoint(temp), self._loop)
 
     async def _do_set_dhw_setpoint(self, temp: float) -> None:
-        try:
-            await self._client.set_dhw_setpoint(temp)
-            # Optimistic state update
-            self._mqtt_set_sensor("kermi_dhw_setpoint", temp)
-        except KermiError as exc:
-            self.log(f"set_dhw_setpoint failed: {exc}", level="ERROR")
+        item = self._verify_item(
+            "dhw_setpoint",
+            temp,
+            temp,
+            clamp_bound=_DHW_MAX_C,
+            on_written=lambda: self._echo_number("kermi_dhw_setpoint", temp),
+            on_readback=lambda value: self._echo_number("kermi_dhw_setpoint", value),
+        )
+        await self._verifier.write_and_verify(
+            [item], self._logged("set_dhw_setpoint", lambda: self._client.set_dhw_setpoint(temp))
+        )
 
     def _on_cmd_dhw_oneshot_setpoint(self, data: dict) -> None:
         payload = data.get("payload", "")
@@ -908,12 +949,16 @@ class KermiBridge(MQTTMixin, hass.Hass):
         asyncio.run_coroutine_threadsafe(self._do_set_quiet_mode(enabled), self._loop)
 
     async def _do_set_quiet_mode(self, enabled: bool) -> None:
-        try:
-            await self._client.set_quiet_mode(enabled)
-            # Optimistic state update
-            self._mqtt_set_sensor_raw("kermi_quiet_mode", "ON" if enabled else "OFF")
-        except KermiError as exc:
-            self.log(f"set_quiet_mode failed: {exc}", level="ERROR")
+        item = self._verify_item(
+            "quiet_mode",
+            enabled,
+            enabled,
+            on_written=lambda: self._echo_raw("kermi_quiet_mode", "ON" if enabled else "OFF"),
+            on_readback=lambda value: self._echo_raw("kermi_quiet_mode", "ON" if value else "OFF"),
+        )
+        await self._verifier.write_and_verify(
+            [item], self._logged("set_quiet_mode", lambda: self._client.set_quiet_mode(enabled))
+        )
 
     def _on_cmd_heating_curve_shift(self, circuit: str, data: dict) -> None:
         payload = data.get("payload", "")
@@ -929,14 +974,30 @@ class KermiBridge(MQTTMixin, hass.Hass):
             return
         asyncio.run_coroutine_threadsafe(self._do_set_heating_curve_shift(shift, circuit), self._loop)
 
-    async def _do_set_heating_curve_shift(self, shift: int, circuit: str) -> None:
-        try:
-            await self._client.set_heating_curve_shift(shift, [circuit.upper()])
-            # Optimistic state update
-            uid = f"kermi_heating_curve_shift_{circuit.lower()}"
-            self._mqtt_set_sensor(uid, shift)
-        except KermiError as exc:
-            self.log(f"set_heating_curve_shift failed: {exc}", level="ERROR")
+    async def _do_set_heating_curve_shift(self, shift: int, circuits: str | list[str] | None) -> None:
+        """`circuits` may be one circuit name, a list, or None (client default MK1+MK2)."""
+        if isinstance(circuits, str):
+            circuits = [circuits.upper()]
+        keyed = circuits if circuits is not None else ["MK1", "MK2"]
+        if not self._valid_circuits("set_heating_curve_shift", keyed):
+            return
+        items = [
+            self._verify_item(
+                f"heating_curve_shift_{c.lower()}",
+                shift,
+                shift,
+                retry_write_fn=self._logged(
+                    "set_heating_curve_shift", lambda c=c: self._client.set_heating_curve_shift(shift, [c.upper()])
+                ),
+                on_written=lambda c=c: self._echo_number(f"kermi_heating_curve_shift_{c.lower()}", shift),
+                on_readback=lambda value, c=c: self._echo_number(f"kermi_heating_curve_shift_{c.lower()}", value),
+            )
+            for c in keyed
+        ]
+        await self._verifier.write_and_verify(
+            items,
+            self._logged("set_heating_curve_shift", lambda: self._client.set_heating_curve_shift(shift, circuits)),
+        )
 
     def _on_cmd_refresh(self, data: dict) -> None:
         if not self._cmd_allowed("refresh", cooldown_s=10.0):
@@ -957,10 +1018,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         elif len(circuits) == 0:
             self.log("set_energy_mode: circuits list is empty", level="ERROR")
             return
-        try:
-            await self._client.set_energy_mode(mode, circuits)
-        except Exception as exc:
-            self.log(f"set_energy_mode failed: {exc}", level="ERROR")
+        await self._do_set_energy_mode(mode, circuits)
 
     async def _svc_set_dhw_setpoint(self, namespace, domain, service, kwargs) -> None:
         temp = kwargs.get("temperature")
@@ -975,10 +1033,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if not (0 <= temp <= 85):
             self.log(f"set_dhw_setpoint: {temp} out of range [0–85]", level="ERROR")
             return
-        try:
-            await self._client.set_dhw_setpoint(temp)
-        except KermiError as exc:
-            self.log(f"set_dhw_setpoint failed: {exc}", level="ERROR")
+        await self._do_set_dhw_setpoint(temp)
 
     async def _svc_set_dhw_oneshot_setpoint(self, namespace, domain, service, kwargs) -> None:
         temp = kwargs.get("temperature")
@@ -1006,10 +1061,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
 
     async def _svc_set_quiet_mode(self, namespace, domain, service, kwargs) -> None:
         enabled = bool(kwargs.get("enabled", True))
-        try:
-            await self._client.set_quiet_mode(enabled)
-        except KermiError as exc:
-            self.log(f"set_quiet_mode failed: {exc}", level="ERROR")
+        await self._do_set_quiet_mode(enabled)
 
     async def _svc_set_heating_curve_shift(self, namespace, domain, service, kwargs) -> None:
         if "shift" not in kwargs:
@@ -1027,10 +1079,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
             self.log(f"set_heating_curve_shift: {shift} out of range [-5, 5]", level="ERROR")
             return
         circuits = kwargs.get("circuits")
-        try:
-            await self._client.set_heating_curve_shift(shift, circuits)
-        except KermiError as exc:
-            self.log(f"set_heating_curve_shift failed: {exc}", level="ERROR")
+        await self._do_set_heating_curve_shift(shift, circuits)
 
     async def _svc_set_wez_mode(self, namespace, domain, service, kwargs) -> None:
         wez = kwargs.get("wez")
@@ -1042,10 +1091,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if mode is None:
             self.log(f"set_wez_mode: unknown mode '{mode_str}'", level="ERROR")
             return
-        try:
-            await self._client.set_wez_mode(int(wez), mode)
-        except Exception as exc:
-            self.log(f"set_wez_mode failed: {exc}", level="ERROR")
+        await self._do_set_wez_mode(int(wez), mode)
 
     async def _svc_refresh(self, namespace, domain, service, kwargs) -> None:
         await self._poll({})
