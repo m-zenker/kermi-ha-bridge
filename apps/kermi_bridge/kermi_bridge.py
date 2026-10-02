@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import operator
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
 import appdaemon.plugins.hass.hassapi as hass
 
@@ -24,6 +27,7 @@ from kermi_bridge.kermi_client import (
     WezMode,
 )
 from kermi_bridge.mqtt_mixin import MQTTMixin
+from kermi_bridge.write_verifier import AsyncWriteVerifier, VerifyItem, matches_float
 
 from .config_loader import ConfigError, load_config
 
@@ -33,6 +37,41 @@ _ENERGY_MODE_NAMES = {e.name: e for e in EnergyMode}
 _ENERGY_MODE_OPTIONS = [e.name for e in EnergyMode]
 _WEZ_MODE_OPTIONS = [e.name for e in WezMode]
 _WEZ_MODE_NAMES = {e.name: e for e in WezMode}
+
+# Write readback (spec §4.3). Firmware/user-confirmed DHW maximum: the only ok_clamped bound.
+_DHW_MAX_C = 60.0
+
+
+def _norm_energy_mode(raw: Any) -> str:
+    return EnergyMode(int(raw)).name
+
+
+def _norm_wez_mode(raw: Any) -> str:
+    return WezMode(int(raw)).name
+
+
+# canonical verify key -> (KermiClient dp key to read back, normaliser to the canonical value type)
+_VERIFY_READ: dict[str, tuple[str, Callable[[Any], Any]]] = {
+    "energy_mode_mk1": ("energy_mode_mk1", _norm_energy_mode),
+    "energy_mode_mk2": ("energy_mode_mk2", _norm_energy_mode),
+    "energy_mode_hk": ("energy_mode_hk", _norm_energy_mode),
+    "wez_mode_1": ("wez1_betriebsart", _norm_wez_mode),
+    "wez_mode_2": ("wez2_betriebsart", _norm_wez_mode),
+    "heating_curve_shift_mk1": ("heating_curve_shift_mk1", lambda v: int(v)),
+    "heating_curve_shift_mk2": ("heating_curve_shift_mk2", lambda v: int(v)),
+    "heating_curve_shift_hk": ("heating_curve_shift_hk", lambda v: int(v)),
+    "dhw_setpoint": ("dhw_setpoint", lambda v: float(v)),
+    "quiet_mode": ("quiet_mode", lambda v: bool(v)),
+}
+# Keys whose device truth comes from the separate control read (the other keys come from the main read).
+_CONTROL_KEYS = (
+    "heating_curve_shift_mk1",
+    "heating_curve_shift_mk2",
+    "heating_curve_shift_hk",
+    "dhw_setpoint",
+    "quiet_mode",
+)
+_MATCHERS: dict[str, Callable[[Any, Any], bool]] = {"dhw_setpoint": matches_float}
 
 # Device block for MQTT Discovery
 _KERMI_DEVICE = {
@@ -246,12 +285,20 @@ class KermiBridge(MQTTMixin, hass.Hass):
             device_id=kb.get("device_id"),
             timeout=kb["timeout_s"],
         )
+        self._readback_delay_s: float = kb["readback_delay_s"]
+        self._control_read_failed: bool = False
+        self._verifier = AsyncWriteVerifier(
+            publish=self._publish_verify,
+            log=lambda message, level="INFO": self.log(message, level=level),
+            delay_s=self._readback_delay_s,
+        )
         self._mqtt_setup(self.args, "kermi_bridge", _KERMI_DEVICE)
         if self._mqtt_enabled:
             self._cleanup_old_mqtt_discovery()
             self._publish_mqtt_discovery()
             self._subscribe_mqtt_commands()
             self._mqtt_publish_availability("online")
+            self._publish_verify(self._verifier.snapshot())  # clears retained pre-restart data
         else:
             self._register_services()
 
@@ -305,6 +352,17 @@ class KermiBridge(MQTTMixin, hass.Hass):
             None,
             None,
             json_attrs_topic=self._attrs_topic("kermi_bridge_status"),
+        )
+
+        # Write-verify sensor (spec §3): state = failures in the last 24 h, records in attributes.
+        self._mqtt_publish_sensor_discovery(
+            "kermi_write_verify",
+            "Kermi Write Verify",
+            "",
+            "mdi:check-decagram",
+            None,
+            None,
+            json_attrs_topic=self._attrs_topic("kermi_write_verify"),
         )
 
         # Binary sensor
@@ -712,6 +770,38 @@ class KermiBridge(MQTTMixin, hass.Hass):
                     attributes=_ENTITY_ATTRS.get(entity_id, {}),
                 )
 
+    # ── Write readback helpers ─────────────────────────────────────────────────
+
+    async def _read_canonical(self, key: str) -> Any:
+        """Read one verify key from the device and normalise it; None when unavailable/unparseable."""
+        dp_key, norm = _VERIFY_READ[key]
+        raw = (await self._client.read_values([dp_key])).get(dp_key)
+        if raw is None:
+            return None
+        try:
+            return norm(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _verify_item(self, key: str, requested: Any, expected: Any, **kwargs: Any) -> VerifyItem:
+        return VerifyItem(
+            key=key,
+            requested=requested,
+            expected=expected,
+            read_fn=lambda: self._read_canonical(key),
+            matches=_MATCHERS.get(key, operator.eq),
+            **kwargs,
+        )
+
+    def _publish_verify(self, snapshot: dict) -> None:
+        if not self._mqtt_enabled:
+            return
+        self._mqtt_set_sensor_raw("kermi_write_verify", str(int(snapshot["failures_24h"])))
+        self._mqtt_publish_sensor_attributes(
+            "kermi_write_verify",
+            {"schema": snapshot["schema"], "records": snapshot["records"], "last_failure": snapshot["last_failure"]},
+        )
+
     # ── MQTT command handlers ──────────────────────────────────────────────────
 
     def _cmd_allowed(self, key: str, cooldown_s: float = 5.0) -> bool:
@@ -963,5 +1053,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
     async def terminate(self) -> None:
         if getattr(self, "_mqtt_enabled", False):
             self._mqtt_publish_availability("offline")
+        if hasattr(self, "_verifier"):
+            await self._verifier.aclose()
         if hasattr(self, "_client"):
             await self._client.close()

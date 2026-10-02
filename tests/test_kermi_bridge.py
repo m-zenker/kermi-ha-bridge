@@ -150,6 +150,8 @@ def _make_bridge_instance(config_path: str, extra_args: dict | None = None) -> K
 def mock_client():
     client = AsyncMock()
     client.read_sensors = AsyncMock(return_value=_make_sensors())
+    client.read_values = AsyncMock(return_value={})
+    client.read_control = AsyncMock(return_value={})
     client.set_energy_mode = AsyncMock()
     client.set_dhw_setpoint = AsyncMock()
     client.set_dhw_oneshot_setpoint = AsyncMock()
@@ -1128,3 +1130,81 @@ class TestGlobalAlarmAndFanPowerMqtt:
         asyncio.run(mqtt_bridge._poll({}))
         state_calls = [c for c in mqtt_bridge.call_service_calls if "kermi_global_alarm/state" in c.get("topic", "")]
         assert state_calls and state_calls[-1]["payload"] == "unavailable"
+
+
+# ── Write readback wiring (Plan 3 Task 3) ─────────────────────────────────────
+
+
+class TestVerifySensor:
+    def _pubs(self, b):
+        return [c for c in b.call_service_calls if c.get("service") == "mqtt/publish"]
+
+    def test_discovery_published_with_json_attributes(self, mqtt_bridge):
+        disc = [
+            c for c in self._pubs(mqtt_bridge)
+            if c["topic"] == "homeassistant/sensor/em_kermi_bridge_kermi_write_verify/config"
+        ]  # fmt: skip
+        assert len(disc) == 1
+        payload = _json.loads(disc[0]["payload"])
+        assert payload["json_attributes_topic"] == (
+            "homeassistant/energy_manager/kermi_bridge/sensor/kermi_write_verify/attributes"
+        )
+
+    def test_empty_snapshot_published_on_initialize(self, mqtt_bridge):
+        state = [
+            c for c in self._pubs(mqtt_bridge)
+            if c["topic"] == "homeassistant/energy_manager/kermi_bridge/sensor/kermi_write_verify/state"
+        ]  # fmt: skip
+        attrs = [
+            c for c in self._pubs(mqtt_bridge)
+            if c["topic"] == "homeassistant/energy_manager/kermi_bridge/sensor/kermi_write_verify/attributes"
+        ]  # fmt: skip
+        assert state[-1]["payload"] == "0"
+        assert _json.loads(attrs[-1]["payload"]) == {"schema": 1, "records": {}, "last_failure": None}
+
+    def test_legacy_mode_publishes_nothing_for_the_verify_sensor(self, bridge):
+        bridge._publish_verify(bridge._verifier.snapshot())
+        assert not [c for c in bridge.call_service_calls if "write_verify" in c.get("topic", "")]
+
+    def test_verifier_uses_configured_delay(self, bridge):
+        assert bridge._verifier._delay_s == 2.0
+
+    def test_terminate_cancels_verify_tasks(self, bridge):
+        async def _scenario():
+            gate = asyncio.Event()
+
+            async def _gated(_s):
+                await gate.wait()
+
+            bridge._verifier._sleep = _gated
+            item = bridge._verify_item("quiet_mode", True, True)
+            await bridge._verifier.write_and_verify([item], AsyncMock())
+            assert bridge._verifier._tasks
+            await bridge.terminate()
+            assert not bridge._verifier._tasks
+
+        asyncio.run(_scenario())
+
+
+class TestReadCanonical:
+    @pytest.mark.parametrize(
+        "key,dp,raw,expected",
+        [
+            ("energy_mode_mk1", "energy_mode_mk1", 3, "COMFORT"),
+            ("wez_mode_1", "wez1_betriebsart", 2, "BOTH"),
+            ("heating_curve_shift_mk2", "heating_curve_shift_mk2", 1.0, 1),
+            ("dhw_setpoint", "dhw_setpoint", 45, 45.0),
+            ("quiet_mode", "quiet_mode", 1, True),
+        ],
+    )
+    def test_normalises_device_values(self, bridge, mock_client, key, dp, raw, expected):
+        mock_client.read_values.return_value = {dp: raw}
+        got = asyncio.run(bridge._read_canonical(key))
+        assert got == expected and type(got) is type(expected)
+        mock_client.read_values.assert_awaited_with([dp])
+
+    def test_missing_or_unparseable_value_is_none(self, bridge, mock_client):
+        mock_client.read_values.return_value = {}
+        assert asyncio.run(bridge._read_canonical("dhw_setpoint")) is None
+        mock_client.read_values.return_value = {"energy_mode_mk1": 99}
+        assert asyncio.run(bridge._read_canonical("energy_mode_mk1")) is None

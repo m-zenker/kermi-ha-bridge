@@ -26,6 +26,7 @@ def _write(tmp_path: Path, data: dict) -> Path:
 
 # ── TestMissingRequiredFields ─────────────────────────────────────────────────
 
+
 class TestMissingRequiredFields:
     def test_missing_host(self, tmp_path):
         p = _write(tmp_path, {"kermi_bridge": {"password": "test"}})
@@ -44,6 +45,7 @@ class TestMissingRequiredFields:
 
 
 # ── TestDefaults ──────────────────────────────────────────────────────────────
+
 
 class TestDefaults:
     def test_poll_interval_default(self, tmp_path):
@@ -67,14 +69,13 @@ class TestDefaults:
         assert cfg["kermi_bridge"].get("device_id") is None
 
     def test_explicit_device_id_preserved(self, tmp_path):
-        data = {
-            "kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "device_id": "test-uuid-1234"}
-        }
+        data = {"kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "device_id": "test-uuid-1234"}}
         cfg = load_config(_write(tmp_path, data))
         assert cfg["kermi_bridge"]["device_id"] == "test-uuid-1234"
 
 
 # ── TestRangeValidation ───────────────────────────────────────────────────────
+
 
 class TestRangeValidation:
     def test_poll_interval_below_minimum_rejected(self, tmp_path):
@@ -89,9 +90,7 @@ class TestRangeValidation:
         assert cfg["kermi_bridge"]["poll_interval_s"] == 10
 
     def test_poll_interval_large_value_accepted(self, tmp_path):
-        data = {
-            "kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "poll_interval_s": 300}
-        }
+        data = {"kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "poll_interval_s": 300}}
         cfg = load_config(_write(tmp_path, data))
         assert cfg["kermi_bridge"]["poll_interval_s"] == 300
 
@@ -115,6 +114,7 @@ class TestRangeValidation:
 
 # ── TestCircuitValidation ─────────────────────────────────────────────────────
 
+
 class TestCircuitValidation:
     def test_all_valid_circuits(self, tmp_path):
         data = {
@@ -127,9 +127,7 @@ class TestCircuitValidation:
         assert cfg["kermi_bridge"]["circuits"] == ["MK1", "MK2", "HK"]
 
     def test_single_circuit(self, tmp_path):
-        data = {
-            "kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "circuits": ["HK"]}
-        }
+        data = {"kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "circuits": ["HK"]}}
         cfg = load_config(_write(tmp_path, data))
         assert cfg["kermi_bridge"]["circuits"] == ["HK"]
 
@@ -145,23 +143,20 @@ class TestCircuitValidation:
             load_config(p)
 
     def test_circuits_not_a_list_rejected(self, tmp_path):
-        data = {
-            "kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "circuits": "MK1"}
-        }
+        data = {"kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "circuits": "MK1"}}
         p = _write(tmp_path, data)
         with pytest.raises(ConfigError):
             load_config(p)
 
     def test_empty_circuit_list_rejected(self, tmp_path):
-        data = {
-            "kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "circuits": []}
-        }
+        data = {"kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "circuits": []}}
         p = _write(tmp_path, data)
         with pytest.raises(ConfigError, match="empty"):
             load_config(p)
 
 
 # ── TestFileErrors ────────────────────────────────────────────────────────────
+
 
 class TestFileErrors:
     def test_missing_file(self, tmp_path):
@@ -184,3 +179,21 @@ class TestFileErrors:
         data = {**MINIMAL_CONFIG, "other_app": {"foo": "bar"}}
         cfg = load_config(_write(tmp_path, data))
         assert cfg["kermi_bridge"]["host"] == "192.168.1.100"
+
+
+# ── readback_delay_s (write readback, Plan 3 Task 3) ──────────────────────────
+
+
+class TestReadbackDelay:
+    def test_default_is_two_seconds(self, tmp_path):
+        assert load_config(_write(tmp_path, MINIMAL_CONFIG))["kermi_bridge"]["readback_delay_s"] == 2.0
+
+    def test_accepts_float_in_range(self, tmp_path):
+        cfg = {"kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "readback_delay_s": 1.5}}
+        assert load_config(_write(tmp_path, cfg))["kermi_bridge"]["readback_delay_s"] == 1.5
+
+    @pytest.mark.parametrize("bad", [0.5, 0, 61, -1])
+    def test_rejects_out_of_range(self, tmp_path, bad):
+        cfg = {"kermi_bridge": {**MINIMAL_CONFIG["kermi_bridge"], "readback_delay_s": bad}}
+        with pytest.raises(ConfigError, match="readback_delay_s"):
+            load_config(_write(tmp_path, cfg))
