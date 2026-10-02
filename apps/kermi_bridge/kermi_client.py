@@ -759,7 +759,7 @@ class KermiClient:
             async with self._session.post(url, json={"Password": self._password}) as resp:
                 resp.raise_for_status()
                 body = await resp.json()
-        except aiohttp.ClientError as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:  # ClientTimeout(total) raises a bare TimeoutError
             raise KermiConnectionError(f"Login request failed: {exc}") from exc
 
         if not body.get("isValid"):
@@ -773,7 +773,7 @@ class KermiClient:
                     raise KermiAuthError("Session expired (401)")
                 resp.raise_for_status()
                 body = await resp.json()
-        except aiohttp.ClientError as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             raise KermiConnectionError(f"GET {endpoint} failed: {exc}") from exc
         return body.get("ResponseData", body)
 
@@ -790,7 +790,7 @@ class KermiClient:
                         return await retry.json()
                 resp.raise_for_status()
                 return await resp.json()
-        except aiohttp.ClientError as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             raise KermiConnectionError(f"POST {endpoint} failed: {exc}") from exc
 
     async def _relogin(self, seen_epoch: int) -> None:

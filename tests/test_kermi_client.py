@@ -260,6 +260,31 @@ class TestConnect:
         with pytest.raises(KermiConnectionError):
             await client.connect()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["post", "get"])
+    async def test_total_timeout_is_a_connection_error(self, method):
+        """aiohttp ClientTimeout(total=...) raises a plain TimeoutError, not ClientError."""
+        resp_cm = MagicMock()
+        resp_cm.__aenter__ = AsyncMock(side_effect=TimeoutError())
+        resp_cm.__aexit__ = AsyncMock(return_value=False)
+        client = _client_with_session(_FakeSession(post=[resp_cm], get=[resp_cm]))
+
+        with pytest.raises(KermiConnectionError):
+            if method == "post":
+                await client._post("Endpoint", {})
+            else:
+                await client._get("Endpoint")
+
+    @pytest.mark.asyncio
+    async def test_login_timeout_is_a_connection_error(self):
+        resp_cm = MagicMock()
+        resp_cm.__aenter__ = AsyncMock(side_effect=TimeoutError())
+        resp_cm.__aexit__ = AsyncMock(return_value=False)
+        client = _client_with_session(_FakeSession(post=[resp_cm]))
+
+        with pytest.raises(KermiConnectionError):
+            await client.connect()
+
 
 # ── read_sensors ─────────────────────────────────────────────────────────────
 
