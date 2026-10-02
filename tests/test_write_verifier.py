@@ -485,3 +485,37 @@ async def test_aclose_cancels_pending_verify_tasks():
     assert v._tasks
     await v.aclose()
     assert not v._tasks
+
+
+@pytest.mark.asyncio
+async def test_duplicate_item_keys_raise_instead_of_deadlocking():
+    v, _, _ = _verifier()
+    dev = Device(False)
+    with pytest.raises(ValueError, match="duplicate"):
+        await asyncio.wait_for(v.write_and_verify([_item(dev), _item(dev)], dev.writer(True)), 1.0)
+    assert not v.is_busy("quiet_mode")
+
+
+@pytest.mark.asyncio
+async def test_group_with_any_fresh_item_rewrites_and_verifies_all_items():
+    gate = asyncio.Event()
+
+    async def _gated(_s):
+        await gate.wait()
+
+    v, _, _ = _verifier(sleep=_gated)
+    a, b = Device(0), Device(0)
+    ia = VerifyItem("a", 1, 1, a.read)
+    await v.write_and_verify([ia], a.writer(1))  # pending a=1
+    gen_a = v._gen["a"]
+
+    async def _group():
+        await a.writer(1)()
+        await b.writer(1)()
+
+    await v.write_and_verify([VerifyItem("a", 1, 1, a.read), VerifyItem("b", 1, 1, b.read)], _group)
+    assert v._gen["a"] == gen_a + 1  # `a` was not skipped as a repeat: the group wrote it, so it is re-verified
+    gate.set()
+    await v.wait_idle()
+    recs = v.snapshot()["records"]
+    assert recs["a"]["state"] == "ok" and recs["b"]["state"] == "ok"

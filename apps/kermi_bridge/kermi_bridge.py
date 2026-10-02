@@ -515,6 +515,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if not self._polling_active:
             return
 
+        t0 = self._verifier.now()  # values read from here on are stale for any key written after this instant
         try:
             sensors = await self._client.read_sensors()
         except KermiAuthError as exc:
@@ -524,7 +525,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
             self.fire_event("kermi_bridge_auth_error", message=str(exc))
             self._polling_active = False
             return
-        except KermiConnectionError as exc:
+        except (KermiConnectionError, TimeoutError) as exc:
             self._consecutive_failures += 1
             self.log(
                 f"KermiBridge connection error #{self._consecutive_failures}: {exc}",
@@ -541,9 +542,9 @@ class KermiBridge(MQTTMixin, hass.Hass):
 
         self._consecutive_failures = 0
         control = await self._read_control()
-        self._publish_sensors(sensors)
-        self._publish_control(control)
-        self._check_drift(sensors, control)
+        self._publish_sensors(sensors, t0)
+        self._publish_control(control, t0)
+        self._check_drift(sensors, control, t0)
         self._set_bridge_status("ok")
 
     def _set_bridge_status(self, state: str) -> None:
@@ -564,17 +565,17 @@ class KermiBridge(MQTTMixin, hass.Hass):
             "poll_interval_s": self._poll_interval_s,
         }
 
-    def _publish_sensors(self, sensors: KermiSensors) -> None:
+    def _publish_sensors(self, sensors: KermiSensors, t0: float | None = None) -> None:
         if self._mqtt_enabled:
-            self._mqtt_publish_sensors(sensors)
+            self._mqtt_publish_sensors(sensors, t0)
         else:
-            self._set_state_publish_sensors(sensors)
+            self._set_state_publish_sensors(sensors, t0)
 
     async def _read_control(self) -> dict[str, Any]:
         """Separate control ReadValues (spec §4.3 item 1): a failure here never affects the main feed."""
         try:
             raw = await self._client.read_control()
-        except KermiError as exc:
+        except (KermiError, TimeoutError) as exc:
             if not self._control_read_failed:
                 self.log(f"KermiBridge control read failed: {exc} — control entities not refreshed", level="WARNING")
             self._control_read_failed = True
@@ -593,20 +594,20 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 continue
         return control
 
-    def _publish_control(self, control: dict[str, Any]) -> None:
+    def _publish_control(self, control: dict[str, Any], t0: float) -> None:
         """Publish device truth for the control entities; keys with a verify in flight are left alone."""
         if not self._mqtt_enabled:
             return
         for circuit in self._circuits:
             key = f"heating_curve_shift_{circuit.lower()}"
-            if key in control and not self._verifier.is_busy(key):
+            if key in control and not self._verifier.written_since(key, t0):
                 self._mqtt_set_sensor(f"kermi_{key}", control[key])
-        if "dhw_setpoint" in control and not self._verifier.is_busy("dhw_setpoint"):
+        if "dhw_setpoint" in control and not self._verifier.written_since("dhw_setpoint", t0):
             self._mqtt_set_sensor("kermi_dhw_setpoint", control["dhw_setpoint"])
-        if "quiet_mode" in control and not self._verifier.is_busy("quiet_mode"):
+        if "quiet_mode" in control and not self._verifier.written_since("quiet_mode", t0):
             self._mqtt_set_sensor_raw("kermi_quiet_mode", "ON" if control["quiet_mode"] else "OFF")
 
-    def _check_drift(self, sensors: KermiSensors, control: dict[str, Any]) -> None:
+    def _check_drift(self, sensors: KermiSensors, control: dict[str, Any], t0: float) -> None:
         """Spec §1 'drift after ok': a settled record whose device value changed becomes `overridden`."""
         observed: dict[str, Any] = dict(control)
         for circuit, mode in (
@@ -620,9 +621,9 @@ class KermiBridge(MQTTMixin, hass.Hass):
             if mode is not None:
                 observed[f"wez_mode_{wez_n}"] = mode.name
         for key, value in observed.items():
-            self._verifier.check_drift(key, value, _MATCHERS.get(key, operator.eq))
+            self._verifier.check_drift(key, value, _MATCHERS.get(key, operator.eq), since=t0)
 
-    def _mqtt_publish_sensors(self, sensors: KermiSensors) -> None:
+    def _mqtt_publish_sensors(self, sensors: KermiSensors, t0: float | None = None) -> None:
         self._mqtt_publish_availability("online")
 
         simple = [
@@ -700,7 +701,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
             ("hk", sensors.energy_mode_hk),
         ]:
             uid = f"kermi_energy_mode_{circuit}"
-            if self._verifier.is_busy(f"energy_mode_{circuit}"):
+            if self._verifier.written_since(f"energy_mode_{circuit}", t0):
                 continue  # a verify is in flight / just written: do not echo the old value
             if mode is None:
                 self._mqtt_set_sensor_raw(uid, "unavailable")
@@ -711,7 +712,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         # WEZ Betriebsart selects
         for wez_n, mode in [(1, sensors.wez1_betriebsart), (2, sensors.wez2_betriebsart)]:
             uid = f"kermi_wez{wez_n}_betriebsart"
-            if self._verifier.is_busy(f"wez_mode_{wez_n}"):
+            if self._verifier.written_since(f"wez_mode_{wez_n}", t0):
                 continue
             if mode is None:
                 self._mqtt_set_sensor_raw(uid, "unavailable")
@@ -719,7 +720,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 self._mqtt_set_sensor_raw(uid, mode.name)
                 self._mqtt_publish_sensor_attributes(uid, {"mode_int": int(mode)})
 
-    def _set_state_publish_sensors(self, sensors: KermiSensors) -> None:
+    def _set_state_publish_sensors(self, sensors: KermiSensors, t0: float | None = None) -> None:
         simple = [
             ("sensor.kermi_outside_temp", sensors.outside_temp),
             ("sensor.kermi_outside_temp_avg", sensors.outside_temp_avg),
@@ -795,7 +796,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
             ("energy_mode_mk2", "sensor.kermi_energy_mode_mk2", sensors.energy_mode_mk2),
             ("energy_mode_hk", "sensor.kermi_energy_mode_hk", sensors.energy_mode_hk),
         ]:
-            if self._verifier.is_busy(key):
+            if self._verifier.written_since(key, t0):
                 continue
             if mode is None:
                 self.set_state(
@@ -811,7 +812,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
             ("wez_mode_1", "sensor.kermi_wez1_betriebsart", sensors.wez1_betriebsart),
             ("wez_mode_2", "sensor.kermi_wez2_betriebsart", sensors.wez2_betriebsart),
         ]:
-            if self._verifier.is_busy(key):
+            if self._verifier.written_since(key, t0):
                 continue
             if mode is None:
                 self.set_state(
@@ -915,6 +916,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
     async def _do_set_energy_mode(self, mode: EnergyMode, circuits: list[str]) -> None:
         if not self._valid_circuits("set_energy_mode", circuits):
             return
+        circuits = list(dict.fromkeys(c.upper() for c in circuits))  # the client is case-sensitive; dedupe keys
         items = [
             self._verify_item(
                 f"energy_mode_{c.lower()}",
@@ -1040,10 +1042,13 @@ class KermiBridge(MQTTMixin, hass.Hass):
     async def _do_set_heating_curve_shift(self, shift: int, circuits: str | list[str] | None) -> None:
         """`circuits` may be one circuit name, a list, or None (client default MK1+MK2)."""
         if isinstance(circuits, str):
-            circuits = [circuits.upper()]
+            circuits = [circuits]
         keyed = circuits if circuits is not None else ["MK1", "MK2"]
         if not self._valid_circuits("set_heating_curve_shift", keyed):
             return
+        keyed = list(dict.fromkeys(c.upper() for c in keyed))  # the client is case-sensitive; dedupe keys
+        if circuits is not None:
+            circuits = keyed
         items = [
             self._verify_item(
                 f"heating_curve_shift_{c.lower()}",
@@ -1142,6 +1147,9 @@ class KermiBridge(MQTTMixin, hass.Hass):
             self.log(f"set_heating_curve_shift: {shift} out of range [-5, 5]", level="ERROR")
             return
         circuits = kwargs.get("circuits")
+        if isinstance(circuits, list) and len(circuits) == 0:
+            self.log("set_heating_curve_shift: circuits list is empty", level="ERROR")
+            return
         await self._do_set_heating_curve_shift(shift, circuits)
 
     async def _svc_set_wez_mode(self, namespace, domain, service, kwargs) -> None:

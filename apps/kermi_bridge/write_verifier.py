@@ -96,24 +96,20 @@ class AsyncWriteVerifier:
 
     async def write_and_verify(self, items: list[VerifyItem], write_fn: Callable[[], Awaitable[None]]) -> None:
         """Write once for the whole group, then verify each item in a background task."""
+        keys = [i.key for i in items]
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"duplicate verify keys in one write: {keys}")  # would lock the same key twice
         now = self._now()
-        fresh: list[VerifyItem] = []
-        for item in items:
-            rec = self._records.get(item.key)
-            if (
-                rec is not None
-                and rec["state"] == PENDING
-                and self._inflight.get(item.key, 0) == 0  # a newer command mid-write makes this record stale
-                and item.matches(rec["expected"], item.expected)
-            ):
-                # Same `expected` re-issued while a check is pending: keep the timer and attempts, but move
-                # cmd_ts so a consumer that re-issued still recognises the record as current (spec §2).
+        repeats = [self._pending_repeat(item) for item in items]
+        if all(repeats):
+            # Same `expected` re-issued for every key while checks are pending: keep timers and attempts, but
+            # move cmd_ts so a consumer that re-issued still recognises the record as current (spec §2).
+            for rec in repeats:
                 rec["cmd_ts"] = now.isoformat()
-                self._emit()
-                continue
-            fresh.append(item)
-        if not fresh:
+            self._emit()
             return
+        # Any fresh item: the group write rewrites every key, so every key is registered and verified.
+        fresh = list(items)
 
         cmd_ts = now.isoformat()
         gens: dict[str, int] = {}
@@ -165,10 +161,37 @@ class AsyncWriteVerifier:
         for item in fresh:
             self._spawn(self._verify(item, gens[item.key], priors[item.key], write_fn))
 
-    def check_drift(self, key: str, current: Any, matches: Callable[[Any, Any], bool] = operator.eq) -> None:
-        """Poll hook: a settled ok/ok_clamped record whose device value changed becomes `overridden`."""
+    def _pending_repeat(self, item: VerifyItem) -> dict[str, Any] | None:
+        rec = self._records.get(item.key)
+        if (
+            rec is not None
+            and rec["state"] == PENDING
+            and self._inflight.get(item.key, 0) == 0  # a newer command mid-write makes this record stale
+            and item.matches(rec["expected"], item.expected)
+        ):
+            return rec
+        return None
+
+    def check_drift(
+        self,
+        key: str,
+        current: Any,
+        matches: Callable[[Any, Any], bool] = operator.eq,
+        *,
+        since: float | None = None,
+    ) -> None:
+        """Poll hook: a settled ok/ok_clamped record whose device value changed becomes `overridden`.
+
+        `since` is the poll's start (see `now`): a value read before a write to this key cannot be drift.
+        """
         rec = self._records.get(key)
-        if rec is None or rec["state"] not in (OK, OK_CLAMPED) or current is None or self.is_busy(key):
+        if (
+            rec is None
+            or rec["state"] not in (OK, OK_CLAMPED)
+            or current is None
+            or self.is_busy(key)
+            or (since is not None and self.written_since(key, since))
+        ):
             return
         target = rec["applied"] if rec["state"] == OK_CLAMPED else rec["expected"]
         if matches(current, target):
@@ -184,6 +207,15 @@ class AsyncWriteVerifier:
             return True
         last = self._last_write.get(key)
         return last is not None and self._mono() - last < 2 * self._delay_s
+
+    def now(self) -> float:
+        """Monotonic clock of the verifier; take it at the start of a poll for `written_since`."""
+        return self._mono()
+
+    def written_since(self, key: str, since: float | None) -> bool:
+        """True if `key` is busy or was written at/after `since`: a value read before `since` is stale for it."""
+        last = self._last_write.get(key)
+        return self.is_busy(key) or (since is not None and last is not None and last >= since)
 
     def snapshot(self) -> dict[str, Any]:
         cutoff = self._now() - timedelta(hours=24)

@@ -1566,3 +1566,81 @@ class TestPollDrift:
         mock_client.read_control.side_effect = KermiReadError("rejected")
         asyncio.run(mqtt_bridge._poll({}))
         assert _records(mqtt_bridge)["dhw_setpoint"]["state"] == "ok"
+
+
+class TestStalePollRace:
+    """A value read before a write must never be treated as fresh after that write (final review I1)."""
+
+    def test_slow_control_read_does_not_mark_own_write_overridden(self, mqtt_bridge, mock_client):
+        _DeviceState(mock_client)  # device: energy_mode_mk1 = NORMAL
+        clock = [1000.0]
+        mqtt_bridge._verifier._mono = lambda: clock[0]
+        mock_client.read_sensors.return_value = _make_sensors(energy_mode_mk1=EnergyMode.NORMAL)  # stale snapshot
+
+        async def _scenario():
+            mqtt_bridge._verifier._sleep = _instant_sleep
+            gate = asyncio.Event()
+
+            async def _slow_control():
+                await gate.wait()
+                return {}
+
+            mock_client.read_control.side_effect = _slow_control
+            poll = asyncio.create_task(mqtt_bridge._poll({}))
+            await asyncio.sleep(0.01)  # main read done (NORMAL), control read in flight
+            await mqtt_bridge._do_set_energy_mode(EnergyMode.COMFORT, ["MK1"])
+            await mqtt_bridge._verifier.wait_idle()
+            assert _records(mqtt_bridge)["energy_mode_mk1"]["state"] == "ok"
+            clock[0] += 4.5  # the control read took ~4.5 s: past the 2 x delay busy window
+            mqtt_bridge.call_service_calls.clear()
+            gate.set()
+            await poll
+
+        asyncio.run(_scenario())
+        assert _records(mqtt_bridge)["energy_mode_mk1"]["state"] == "ok"
+        assert _state_payloads(mqtt_bridge, "kermi_energy_mode_mk1") == []
+
+
+class TestReadTimeouts:
+    """aiohttp total timeouts surface as TimeoutError, not ClientError (final review I2)."""
+
+    def test_control_read_timeout_keeps_main_feed(self, mqtt_bridge, mock_client):
+        mock_client.read_control.side_effect = TimeoutError()
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        assert _state_payloads(mqtt_bridge, "kermi_bridge_status") == ["ok"]
+        assert mqtt_bridge._consecutive_failures == 0
+
+    def test_main_read_timeout_counts_as_connection_failure(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.side_effect = TimeoutError()
+        asyncio.run(mqtt_bridge._poll({}))
+        assert mqtt_bridge._consecutive_failures == 1
+        assert _state_payloads(mqtt_bridge, "kermi_bridge_status") == ["unavailable"]
+
+
+class TestCircuitNormalisation:
+    def _run(self, b, coro):
+        async def _scenario():
+            b._verifier._sleep = _instant_sleep
+            await asyncio.wait_for(coro, 1.0)
+            await asyncio.wait_for(b._verifier.wait_idle(), 1.0)
+
+        asyncio.run(_scenario())
+
+    def test_duplicate_mixed_case_circuits_do_one_group_write(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._run(bridge, bridge._do_set_energy_mode(EnergyMode.COMFORT, ["MK1", "mk1"]))
+        mock_client.set_energy_mode.assert_awaited_once_with(EnergyMode.COMFORT, ["MK1"])
+        assert _records(bridge)["energy_mode_mk1"]["state"] == "ok"
+        assert not bridge._verifier._locks["energy_mode_mk1"].locked()
+
+    def test_curve_shift_duplicates_and_lowercase(self, bridge, mock_client):
+        _DeviceState(mock_client)
+        self._run(bridge, bridge._do_set_heating_curve_shift(2, ["mk1", "MK1", "mk2"]))
+        mock_client.set_heating_curve_shift.assert_awaited_once_with(2, ["MK1", "MK2"])
+        assert _records(bridge)["heating_curve_shift_mk2"]["state"] == "ok"
+
+    def test_legacy_curve_shift_empty_circuits_logs_error(self, bridge, mock_client):
+        asyncio.run(bridge._svc_set_heating_curve_shift("default", "kermi_bridge", "x", {"shift": 1, "circuits": []}))
+        mock_client.set_heating_curve_shift.assert_not_awaited()
+        assert any("[ERROR]" in msg and "empty" in msg for msg in bridge._log_output)
