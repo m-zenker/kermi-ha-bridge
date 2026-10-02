@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
 from kermi_bridge.kermi_client import (
+    _CONTROL_DATAPOINTS,
     _DP,
     _DP_TO_WKN,
     _TYPE_BOOL,
@@ -17,6 +19,7 @@ from kermi_bridge.kermi_client import (
     KermiAuthError,
     KermiClient,
     KermiConnectionError,
+    KermiReadError,
     KermiSensors,
     KermiWriteError,
     WezMode,
@@ -1215,3 +1218,130 @@ class TestReadSensorsAlarmAndFan:
         assert _DP_TO_WKN["global_alarm"] == []
         assert _DP_TO_WKN["alarm_number"] == []
         assert _DP_TO_WKN["fan_power"] == []
+
+
+# ── Read status / read_values / control read (write readback, Plan 3 Task 1) ─
+
+
+class TestReadStatus:
+    @pytest.mark.asyncio
+    async def test_read_sensors_raises_read_error_on_bad_status(self):
+        body = {"StatusCode": 5, "DisplayText": "no", "ExceptionData": {"ErrorCode": 9}, "ResponseData": []}
+        client = _client_with_session(_FakeSession(post=[_mock_response(body)]), device_id=DEVICE_ID)
+        client._connected = True
+        with pytest.raises(KermiReadError, match="ReadValues failed"):
+            await client.read_sensors()
+
+    def test_read_error_is_a_connection_error(self):
+        assert issubclass(KermiReadError, KermiConnectionError)
+
+    @pytest.mark.asyncio
+    async def test_missing_status_code_is_tolerated_on_reads(self):
+        body = {"ResponseData": [{"DatapointConfigId": _DP["outside_temp"], "Value": 3.0}]}
+        client = _client_with_session(_FakeSession(post=[_mock_response(body)]), device_id=DEVICE_ID)
+        client._connected = True
+        assert (await client.read_sensors()).outside_temp == pytest.approx(3.0)
+
+
+class TestReadValues:
+    @pytest.mark.asyncio
+    async def test_returns_requested_values_keyed_by_dp_key(self):
+        body = _make_read_response({"dhw_setpoint": 45.0, "quiet_mode": False, "heating_curve_shift_mk1": 0})
+        client = _client_with_session(_FakeSession(post=[_mock_response(body)]), device_id=DEVICE_ID)
+        client._connected = True
+        got = await client.read_values(["dhw_setpoint", "quiet_mode", "heating_curve_shift_mk1"])
+        assert got == {"dhw_setpoint": 45.0, "quiet_mode": False, "heating_curve_shift_mk1": 0}
+
+    @pytest.mark.asyncio
+    async def test_falsy_values_are_kept_and_missing_items_are_absent(self):
+        body = _make_read_response({"quiet_mode": False})  # dhw_setpoint not returned by the device
+        client = _client_with_session(_FakeSession(post=[_mock_response(body)]), device_id=DEVICE_ID)
+        client._connected = True
+        got = await client.read_values(["quiet_mode", "dhw_setpoint"])
+        assert got == {"quiet_mode": False}
+
+    @pytest.mark.asyncio
+    async def test_payload_contains_only_requested_datapoints(self):
+        session = MagicMock()
+        session.closed = False
+        session.post = MagicMock(return_value=_mock_response(_make_read_response({"dhw_setpoint": 45.0})))
+        client = _client_with_session(session, device_id=DEVICE_ID)
+        client._connected = True
+        await client.read_values(["dhw_setpoint"])
+        sent = session.post.call_args.kwargs["json"]["DatapointValues"]
+        assert [d["DatapointConfigId"] for d in sent] == [_DP["dhw_setpoint"]]
+
+    @pytest.mark.asyncio
+    async def test_bad_status_raises_read_error(self):
+        body = {"StatusCode": 1, "DisplayText": "boom", "ExceptionData": None, "ResponseData": []}
+        client = _client_with_session(_FakeSession(post=[_mock_response(body)]), device_id=DEVICE_ID)
+        client._connected = True
+        with pytest.raises(KermiReadError):
+            await client.read_values(["dhw_setpoint"])
+
+    @pytest.mark.asyncio
+    async def test_unknown_dp_keys_are_skipped_and_empty_request_makes_no_call(self):
+        session = MagicMock()
+        session.closed = False
+        session.post = MagicMock()
+        client = _client_with_session(session, device_id=DEVICE_ID)
+        client._connected = True
+        assert await client.read_values(["no_such_dp"]) == {}
+        session.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_read_control_reads_the_five_control_datapoints(self):
+        assert _CONTROL_DATAPOINTS == [
+            "heating_curve_shift_mk1", "heating_curve_shift_mk2", "heating_curve_shift_hk", "dhw_setpoint", "quiet_mode",
+        ]  # fmt: skip
+        body = _make_read_response({k: 0 for k in _CONTROL_DATAPOINTS})
+        client = _client_with_session(_FakeSession(post=[_mock_response(body)]), device_id=DEVICE_ID)
+        client._connected = True
+        assert set(await client.read_control()) == set(_CONTROL_DATAPOINTS)
+
+    def test_control_datapoints_are_not_in_the_main_read(self):
+        from kermi_bridge.kermi_client import _READ_DATAPOINTS
+
+        assert not set(_CONTROL_DATAPOINTS) & set(_READ_DATAPOINTS)
+
+
+class TestSingleFlightRelogin:
+    @pytest.mark.asyncio
+    async def test_concurrent_401_single_login(self):
+        """Two requests that both get 401 must trigger exactly one re-login."""
+        state = {"logins": 0, "requests": 0}
+
+        def _slow_login_cm():
+            resp = MagicMock()
+            resp.status = 200
+            resp.raise_for_status = MagicMock()
+            resp.json = AsyncMock(return_value=LOGIN_OK)
+
+            async def _enter():
+                await asyncio.sleep(0)  # yield so the second request can hit the lock
+                return resp
+
+            cm = MagicMock()
+            cm.__aenter__ = AsyncMock(side_effect=_enter)
+            cm.__aexit__ = AsyncMock(return_value=False)
+            return cm
+
+        def _post(url, **_kw):
+            if "/Security/Login/" in url:
+                state["logins"] += 1
+                return _slow_login_cm()
+            state["requests"] += 1
+            # the first two data requests (one per concurrent caller) are rejected, later ones succeed
+            status = 401 if state["requests"] <= 2 else 200
+            return _mock_response({"StatusCode": 0, "ResponseData": []}, status=status)
+
+        session = MagicMock()
+        session.closed = False
+        session.post = MagicMock(side_effect=_post)
+        client = _client_with_session(session, device_id=DEVICE_ID)
+        client._connected = True
+
+        await asyncio.gather(client._post("Datapoint/ReadValues", {}), client._post("Datapoint/ReadValues", {}))
+
+        assert state["logins"] == 1
+        assert client._connected is True
