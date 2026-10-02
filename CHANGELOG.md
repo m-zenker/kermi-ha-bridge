@@ -7,6 +7,21 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 
 ## [Unreleased]
 
+### Added
+- Write readback: every control write (`energy_mode_mk1|mk2|hk`, `wez_mode_1|2`, `heating_curve_shift_mk1|mk2|hk`, `dhw_setpoint`, `quiet_mode`) is read back after `readback_delay_s`, retried once if it had no effect, and reported on the new `kermi_write_verify` sensor (state = failures in 24 h; attributes `schema`, `records`, `last_failure`). Record states: `pending`, `ok`, `ok_clamped` (DHW max 60 °C), `overridden`, `failed`, `unverifiable`. Verification runs in tracked background tasks after the awaited write; they are cancelled on `terminate()`, and a cancelled write records `unverifiable`.
+- `write_verifier.py` — async verifier with per-key generation, so a newer command never gets overwritten by an older retry; the repeat-check only coalesces when no newer command is mid-write.
+- Poll publishes device truth for the curve-shift numbers, DHW setpoint number and quiet-mode switch (MQTT mode only; legacy mode has no control truth), skipping keys with a verify in flight. Drift detection: an `ok` record whose device value changes becomes `overridden` ("changed after verify").
+- `kermi_bridge.readback_delay_s` config key (float 1-60, default 2.0).
+
+### Changed
+- `kermi_client.py` — `ReadValues` responses with `StatusCode != 0` raise `KermiReadError` (a `KermiConnectionError`); a missing `StatusCode` is tolerated. New separate control read (`read_control`).
+- `kermi_client.py` — 401 re-login is single-flight (one login for concurrent 401s).
+- Legacy `_svc_*` handlers route through the `_do_set_*` coroutines, so both paths get readback.
+- The DHW one-shot is not verified.
+
+### Tests
+- Full suite: 312 passed.
+
 ## [0.14.0] — 2026-10-02
 
 ### Added
