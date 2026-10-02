@@ -185,14 +185,14 @@ async def test_unverifiable_prior_and_mismatch_goes_straight_to_unverifiable_wit
 
 @pytest.mark.asyncio
 async def test_newer_command_stops_older_verify_no_rewrite():
-    """AUTO verify in flight, BOTH commanded: AUTO must never re-write after BOTH (legionella kick)."""
+    """AUTO verify in flight and AUTO had no effect; BOTH commanded: AUTO must never re-write after BOTH."""
     gate = asyncio.Event()
 
     async def _gated(_s):
         await gate.wait()
 
     v, _, _ = _verifier(sleep=_gated)
-    dev = Device("BOTH_OLD", ignore_writes=0)
+    dev = Device("OLD", ignore_writes=2)  # AUTO and the first BOTH write are both ignored: device still shows prior
 
     def mk(target):
         return VerifyItem(key="wez_mode_1", requested=target, expected=target, read_fn=dev.read)
@@ -201,9 +201,92 @@ async def test_newer_command_stops_older_verify_no_rewrite():
     await v.write_and_verify([mk("BOTH")], dev.writer("BOTH"))
     gate.set()
     await v.wait_idle()
-    assert dev.writes == ["AUTO", "BOTH"]  # no third write
+    # AUTO's verify is stale and exits without a retry; only BOTH's own verify retries (BOTH), never AUTO.
+    assert dev.writes == ["AUTO", "BOTH", "BOTH"]
     rec = v.snapshot()["records"]["wez_mode_1"]
-    assert rec["expected"] == "BOTH" and rec["state"] == "ok"
+    assert rec["expected"] == "BOTH" and rec["state"] == "ok" and rec["attempts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_repeat_of_older_command_while_newer_is_mid_write_is_not_skipped():
+    """E1: AUTO pending, BOTH mid-write, AUTO re-sent: the re-send is the newest command, not a repeat."""
+    gate = asyncio.Event()
+    release_both = asyncio.Event()
+
+    async def _gated(_s):
+        await gate.wait()
+
+    v, _, _ = _verifier(sleep=_gated)
+    dev = Device("OLD")
+
+    def mk(target):
+        return VerifyItem(key="wez_mode_1", requested=target, expected=target, read_fn=dev.read)
+
+    async def slow_both():
+        await release_both.wait()
+        await dev.writer("BOTH")()
+
+    await v.write_and_verify([mk("AUTO")], dev.writer("AUTO"))
+    both = asyncio.ensure_future(v.write_and_verify([mk("BOTH")], slow_both))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    auto2 = asyncio.ensure_future(v.write_and_verify([mk("AUTO")], dev.writer("AUTO")))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    release_both.set()
+    await asyncio.gather(both, auto2)
+    gate.set()
+    await v.wait_idle()
+    assert dev.writes == ["AUTO", "BOTH", "AUTO"]  # the newest command was written
+    rec = v.snapshot()["records"]["wez_mode_1"]
+    assert rec["expected"] == "AUTO" and rec["state"] == "ok" and dev.value == "AUTO"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_while", ["write", "lock"])
+async def test_cancelled_command_leaves_no_permanently_pending_record(cancel_while):
+    """E3: caller cancelled after the generation was bumped: old pending record must become terminal."""
+    gate = asyncio.Event()
+    block = asyncio.Event()
+    mono = {"t": 100.0}
+
+    async def _gated(_s):
+        await gate.wait()
+
+    v, _, _ = _verifier(sleep=_gated, mono=lambda: mono["t"])
+    dev = Device(False)
+    await v.write_and_verify([_item(dev, expected=True)], dev.writer(True))
+    assert v.snapshot()["records"]["quiet_mode"]["state"] == "pending"
+
+    async def blocked_write():
+        await block.wait()
+
+    holder = None
+    if cancel_while == "lock":  # another command holds the key lock while the victim waits for it
+        holder = asyncio.ensure_future(v.write_and_verify([_item(dev, expected=False, requested=False)], blocked_write))
+        for _ in range(3):
+            await asyncio.sleep(0)
+    victim = asyncio.ensure_future(
+        v.write_and_verify(
+            [_item(dev, expected=5, requested=5)], blocked_write if cancel_while == "write" else dev.writer(5)
+        )
+    )
+    for _ in range(3):
+        await asyncio.sleep(0)
+    victim.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await victim
+    if holder is not None:
+        block.set()
+        await holder
+    gate.set()
+    await v.wait_idle()
+    mono["t"] += 100
+    rec = v.snapshot()["records"]["quiet_mode"]
+    if cancel_while == "write":
+        assert rec["state"] == "unverifiable" and "cancelled" in rec["reason"]
+    assert rec["state"] != "pending"
+    assert v.is_busy("quiet_mode") is False
 
 
 @pytest.mark.asyncio
@@ -218,8 +301,13 @@ async def test_newer_write_starts_while_older_verify_sleeps():
     dev = Device(0)
     item = lambda t: VerifyItem(key="heating_curve_shift_mk1", requested=t, expected=t, read_fn=dev.read)  # noqa: E731
     await v.write_and_verify([item(1)], dev.writer(1))
-    await asyncio.wait_for(v.write_and_verify([item(2)], dev.writer(2)), timeout=1)  # would hang if the lock were held
-    gate.set()
+    for _ in range(3):
+        await asyncio.sleep(0)  # let the first verify task start and block in its sleep
+    try:
+        # would time out if the lock were held across the first verify's sleep
+        await asyncio.wait_for(v.write_and_verify([item(2)], dev.writer(2)), timeout=0.5)
+    finally:
+        gate.set()
     await v.wait_idle()
     assert dev.writes == [1, 2]
 

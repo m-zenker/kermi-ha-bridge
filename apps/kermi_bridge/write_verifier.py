@@ -100,7 +100,12 @@ class AsyncWriteVerifier:
         fresh: list[VerifyItem] = []
         for item in items:
             rec = self._records.get(item.key)
-            if rec is not None and rec["state"] == PENDING and item.matches(rec["expected"], item.expected):
+            if (
+                rec is not None
+                and rec["state"] == PENDING
+                and self._inflight.get(item.key, 0) == 0  # a newer command mid-write makes this record stale
+                and item.matches(rec["expected"], item.expected)
+            ):
                 # Same `expected` re-issued while a check is pending: keep the timer and attempts, but move
                 # cmd_ts so a consumer that re-issued still recognises the record as current (spec §2).
                 rec["cmd_ts"] = now.isoformat()
@@ -148,6 +153,12 @@ class AsyncWriteVerifier:
                             "reason": "",
                         },
                     )
+        except BaseException:
+            # Cancelled (or otherwise aborted) before this command produced a record: the older pending record
+            # is stale and its verify exits on the generation check, so write a terminal record or it hangs.
+            for item in fresh:
+                self._record_aborted(item, gens[item.key], cmd_ts, priors.get(item.key, UNVERIFIABLE))
+            raise
         finally:
             for item in fresh:
                 self._inflight[item.key] -= 1
@@ -281,6 +292,27 @@ class AsyncWriteVerifier:
         if self._gen.get(item.key) == gen:
             self._account(item.key, FAILED, reason)
             self._emit()
+
+    def _record_aborted(self, item: VerifyItem, gen: int, cmd_ts: str, prior: Any) -> None:
+        if self._gen.get(item.key) != gen:
+            return
+        rec = self._records.get(item.key)
+        if rec is not None and rec["cmd_ts"] == cmd_ts:
+            return  # this command already has its record
+        reason = "write cancelled before completion; device state unknown"
+        self._records[item.key] = {
+            "requested": item.requested,
+            "expected": item.expected,
+            "prior": _json(prior),
+            "applied": None,
+            "state": UNVERIFIABLE_STATE,
+            "attempts": 1,
+            "cmd_ts": cmd_ts,
+            "ts": self._now().isoformat(),
+            "reason": reason,
+        }
+        self._account(item.key, UNVERIFIABLE_STATE, reason)
+        self._emit()
 
     def _settle(self, item: VerifyItem, gen: int, state: str, reason: str, applied: Any) -> None:
         rec = self._records.get(item.key)
