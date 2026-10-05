@@ -26,7 +26,7 @@ def _poll_interval(value: Any) -> int:
 
 
 def _circuit_list(value: Any) -> list[str]:
-    if not isinstance(value, (list, tuple)):
+    if not isinstance(value, list | tuple):
         raise vol.Invalid("circuits must be a list")
     if not value:
         raise vol.Invalid("circuits must not be empty")
@@ -45,6 +45,7 @@ _KERMI_BRIDGE_SCHEMA = vol.Schema(
         vol.Optional("max_failures", default=5): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Optional("timeout_s", default=10): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Optional("circuits", default=("MK1", "MK2")): _circuit_list,
+        vol.Optional("readback_delay_s", default=2.0): vol.All(vol.Coerce(float), vol.Range(min=1, max=60)),
     },
     extra=vol.ALLOW_EXTRA,
 )

@@ -25,6 +25,7 @@ The bridge auto-detects firmware at startup via WellKnownName resolution and sel
 - [Config reference](#config-reference)
 - [Verifying the installation](#verifying-the-installation)
 - [Firmware variants](#firmware-variants)
+- [Write readback](#write-readback)
 - [Published entities](#published-entities)
 - [Available services](#available-services)
 - [Events fired](#events-fired)
@@ -152,6 +153,7 @@ All keys go under the `kermi_bridge:` mapping in `config.yaml`.
 | `poll_interval_s` | no | `30` | Poll interval in seconds (minimum `10`) |
 | `max_failures` | no | `5` | Consecutive failures before `kermi_bridge_connection_error` fires |
 | `timeout_s` | no | `10` | Per-request HTTP timeout in seconds |
+| `readback_delay_s` | no | `2.0` | Seconds to wait before reading a written control value back (1-60); see [Write readback](#write-readback) |
 | `device_id` | no | auto | x-center device GUID — omit to let the bridge discover it |
 
 The following keys go in `apps.yaml` (not `config.yaml`), under the `kermi_bridge:` app registration:
@@ -202,6 +204,22 @@ If GUID resolution fails at startup (e.g. the x-center is temporarily unreachabl
 
 ---
 
+## Write readback
+
+Every control write is read back from the x-center after `kermi_bridge.readback_delay_s`. If the value is unchanged the write is retried once; the outcome is recorded per key.
+
+**Verified keys:** `energy_mode_mk1|mk2|hk`, `wez_mode_1|2`, `heating_curve_shift_mk1|mk2|hk`, `dhw_setpoint`, `quiet_mode`. The DHW one-shot setpoint and trigger are not verified.
+
+**Record states:** `pending`, `ok`, `ok_clamped` (DHW setpoint held at the 60 °C firmware maximum), `overridden` (device holds neither the expected nor the previous value; never retried), `failed` (no effect after one retry, or the write or retry write raised an error), `unverifiable` (readback unavailable or the write was cancelled). An `ok` record whose device value later changes (e.g. edited on the touchscreen) becomes `overridden` ("changed after verify") at the next poll.
+
+**`kermi_bridge.readback_delay_s`** (float, 1-60, default `2.0`) is set in `config.yaml` with the other `kermi_bridge:` keys.
+
+**`kermi_write_verify` sensor:** state is the number of failures in the last 24 h; attributes are `schema` (currently `1`), `records` (per-key record) and `last_failure`. With MQTT discovery the poll also publishes device truth for the curve-shift numbers, the DHW setpoint number and the quiet-mode switch (legacy mode publishes no control truth and no `kermi_write_verify` sensor, so verify and drift outcomes appear only in the log).
+
+> The live entity id is only known after first discovery; HA typically adds a `heizungskeller_` prefix (e.g. `sensor.heizungskeller_em_kermi_bridge_kermi_write_verify`). Check Developer Tools -> States.
+
+---
+
 ## Published entities
 
 Sensors available on **all firmware**:
@@ -231,6 +249,7 @@ Sensors available on **all firmware**:
 | `sensor.kermi_fan_power` | Fan power draw (%) |
 | `sensor.kermi_energy_mode_mk1` / `_mk2` / `_hk` | EnergyMode per circuit (ECO/NORMAL/COMFORT/CUSTOM) |
 | `sensor.kermi_bridge_status` | Bridge health (`ok` / `unavailable` / `auth_error`) |
+| `sensor.kermi_write_verify` | Write readback outcomes: state = failures in the last 24 h; attributes `schema`, `records`, `last_failure` (MQTT mode only; see Write readback) |
 
 Sensors available on **Rubin / x-change dynamic pro firmware only** (show `unavailable` on classic):
 

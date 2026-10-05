@@ -14,6 +14,7 @@ All I/O methods re-authenticate automatically if the session has expired.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -203,6 +204,16 @@ _READ_DATAPOINTS = [
     "heater_power",
 ]
 
+# Control values read back for write verification (spec §4.3 item 1). Deliberately NOT part of
+# _READ_DATAPOINTS: a separate ReadValues keeps a rejected control batch from affecting the sensor feed.
+_CONTROL_DATAPOINTS = [
+    "heating_curve_shift_mk1",
+    "heating_curve_shift_mk2",
+    "heating_curve_shift_hk",
+    "dhw_setpoint",
+    "quiet_mode",
+]
+
 
 class EnergyMode(IntEnum):
     """Heat pump energy mode — controls setpoint offset per heating circuit."""
@@ -296,6 +307,11 @@ class KermiConnectionError(KermiError):
     """Network error reaching the heat pump."""
 
 
+class KermiReadError(KermiConnectionError):
+    """A ReadValues call returned StatusCode != 0 (subclass of KermiConnectionError by design: a failed
+    main read counts as a connection failure in the poll; the control read catches it locally)."""
+
+
 class KermiWriteError(KermiError):
     """The device rejected a WriteValues request."""
 
@@ -329,6 +345,8 @@ class KermiClient:
         self._dp_dtype: dict[str, int] = {}  # dp_key → DeviceType (set at connect)
         self._dtype_device: dict[int, str] = {}  # DeviceType → first DeviceId (set at connect)
         self._dp_device: dict[str, str] = {}  # dp_key → specific DeviceId (overrides dtype routing)
+        self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
+        self._login_epoch = 0  # bumped after every successful re-login
 
     # ── Context manager ───────────────────────────────────────────────────────
 
@@ -492,7 +510,39 @@ class KermiClient:
                 if self._dp.get(name) is not None
             ]
         }
-        return await self._post("Datapoint/ReadValues", payload)
+        data = await self._post("Datapoint/ReadValues", payload)
+        self._check_read_status(data)
+        return data
+
+    @staticmethod
+    def _check_read_status(data: dict) -> None:
+        # A missing StatusCode is tolerated on reads (older fixtures/firmware); the write paths stay strict.
+        if data.get("StatusCode", 0) != 0:
+            raise KermiReadError(
+                f"ReadValues failed: {data.get('DisplayText')} ({(data.get('ExceptionData') or {}).get('ErrorCode')})"
+            )
+
+    async def read_values(self, dp_keys: list[str]) -> dict[str, Any]:
+        """Read specific datapoints; returns ``{dp_key: raw Value}`` for the items the device returned.
+
+        Unknown dp keys are skipped; items the device did not return are absent from the result.
+        Raises :class:`KermiReadError` when the device answers StatusCode != 0.
+        """
+        await self._ensure_connected()
+        keys = [k for k in dp_keys if self._dp.get(k) is not None]
+        if not keys:
+            return {}
+        payload = {
+            "DatapointValues": [{"DatapointConfigId": self._dp[k], "DeviceId": self._device_for(k)} for k in keys]
+        }
+        data = await self._post("Datapoint/ReadValues", payload)
+        self._check_read_status(data)
+        by_id = {item.get("DatapointConfigId"): item.get("Value") for item in data.get("ResponseData") or []}
+        return {k: by_id[self._dp[k]] for k in keys if by_id.get(self._dp[k]) is not None}
+
+    async def read_control(self) -> dict[str, Any]:
+        """Read the five control datapoints (curve shifts, DHW setpoint, quiet mode) in a separate call."""
+        return await self.read_values(_CONTROL_DATAPOINTS)
 
     async def set_energy_mode(
         self,
@@ -709,7 +759,7 @@ class KermiClient:
             async with self._session.post(url, json={"Password": self._password}) as resp:
                 resp.raise_for_status()
                 body = await resp.json()
-        except aiohttp.ClientError as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:  # ClientTimeout(total) raises a bare TimeoutError
             raise KermiConnectionError(f"Login request failed: {exc}") from exc
 
         if not body.get("isValid"):
@@ -723,26 +773,35 @@ class KermiClient:
                     raise KermiAuthError("Session expired (401)")
                 resp.raise_for_status()
                 body = await resp.json()
-        except aiohttp.ClientError as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             raise KermiConnectionError(f"GET {endpoint} failed: {exc}") from exc
         return body.get("ResponseData", body)
 
     async def _post(self, endpoint: str, payload: dict) -> dict:
         url = f"{self._base}/{endpoint}/{self._dest}"
+        epoch = self._login_epoch
         try:
             async with self._session.post(url, json=payload) as resp:
                 if resp.status == 401:
-                    self._connected = False
-                    await self._login()
-                    self._connected = True
+                    await self._relogin(epoch)
                     # Retry once after re-auth.
                     async with self._session.post(url, json=payload) as retry:
                         retry.raise_for_status()
                         return await retry.json()
                 resp.raise_for_status()
                 return await resp.json()
-        except aiohttp.ClientError as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             raise KermiConnectionError(f"POST {endpoint} failed: {exc}") from exc
+
+    async def _relogin(self, seen_epoch: int) -> None:
+        """Re-authenticate once, however many requests hit a 401 concurrently."""
+        async with self._login_lock:
+            if self._login_epoch != seen_epoch:
+                return  # another request already re-authenticated while we waited for the lock
+            self._connected = False
+            await self._login()
+            self._connected = True
+            self._login_epoch += 1
 
     def _parse_sensors(self, response: dict) -> KermiSensors:
         """Build a :class:`KermiSensors` from a ReadValues response dict."""
