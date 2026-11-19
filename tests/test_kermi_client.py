@@ -1246,12 +1246,25 @@ class TestUnknownGuidPruning:
         assert _DP[self.MISSING_KEY] in sent
 
     @pytest.mark.asyncio
-    async def test_empty_wkn_key_is_never_pruned(self):
+    async def test_empty_wkn_key_is_pruned_on_rubin(self):
+        # Classic-only GUIDs with no WKN alias must not stay in the batch on Rubin (the catalogue is authoritative),
+        # otherwise the device keeps rejecting every read (issue #5).
         client = self._rubin_client(self.EXEMPT_KEY)
         await client.connect()
 
         assert _DP_TO_WKN[self.EXEMPT_KEY] == []
-        assert self.EXEMPT_KEY not in client._unavailable
+        assert client._unavailable == {self.EXEMPT_KEY}
+        sent = {v["DatapointConfigId"] for v in (await self._read_payload(client))["DatapointValues"]}
+        assert _DP[self.EXEMPT_KEY] not in sent
+
+    @pytest.mark.asyncio
+    async def test_empty_wkn_key_is_left_alone_on_classic(self, caplog):
+        caplog.set_level(logging.INFO)
+        client = self._client(DEVICES_RESPONSE, self._catalogue(self._all_guids_except(self.EXEMPT_KEY)))
+        await client.connect()
+
+        assert client._unavailable == set()
+        assert self.EXEMPT_KEY not in caplog.text
         sent = {v["DatapointConfigId"] for v in (await self._read_payload(client))["DatapointValues"]}
         assert _DP[self.EXEMPT_KEY] in sent
 

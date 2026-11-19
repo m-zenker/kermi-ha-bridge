@@ -20,11 +20,11 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - The DHW one-shot is not verified.
 
 ### Fixed
-- Issue #5: a heat pump that does not know one of the bridge's hardcoded read GUIDs rejects the whole `ReadValues` batch (`EX_LO_DATAPOINT_005`), which left every sensor unavailable. On Rubin firmware (DeviceType 95/97), `_resolve_guids` now skips read datapoints whose GUID is missing from the device's live catalogue and logs one warning naming them; all other sensors keep working. On classic firmware the same candidates are only logged at INFO and still read, because it is not known that every classic hardcoded GUID is listed in the catalogue. Keys with no WKN alias are never skipped, and nothing is skipped when any catalogue fetch failed, returned an error status, or came back empty. `_dp` is unchanged, so writes to a skipped key still send its GUID; its write readback is recorded as `unverifiable`.
+- Issue #5: a heat pump that does not know one of the bridge's hardcoded read GUIDs rejects the whole `ReadValues` batch (`EX_LO_DATAPOINT_005`), which left every sensor unavailable. On Rubin firmware (DeviceType 95/97), `_resolve_guids` now skips read datapoints whose GUID is missing from the device's live catalogue and logs one warning naming them; all other sensors keep working. This includes classic-only GUIDs that have no WKN alias (`evu_status`, `wez1_status`, `wez2_status`, `global_alarm`, `alarm_number`, `fan_power`), which would otherwise stay in every Rubin batch. On classic firmware the same check only logs at INFO (and only for keys with a WKN alias) and still reads everything, because it is not known that every classic hardcoded GUID is listed in the catalogue. Nothing is skipped when any catalogue fetch failed, returned an error status, or came back empty. `_dp` is unchanged, so writes to a skipped key still send its GUID; its write readback is recorded as `unverifiable`.
 - The reactive retry for a GUID that is in the catalogue but still rejected is not included: it needs the real `ExceptionData` payload from the reporter.
 
 ### Tests
-- Full suite: 337 passed.
+- Full suite: 338 passed.
 
 ## [0.14.0] — 2026-10-02
 

@@ -486,15 +486,17 @@ class KermiClient:
             )
 
             # A device rejects a whole ReadValues batch if it does not know one GUID (issue #5). Rubin catalogues are
-            # authoritative, so GUIDs absent from a healthy one are skipped on reads. Classic units only log them: not
-            # every classic hardcoded GUID is known to be listed. Keys without a WKN alias are never touched.
+            # authoritative, so every GUID absent from a healthy one is skipped on reads, including classic-only GUIDs
+            # with no WKN alias. Classic units only log them, and only for keys that have a WKN alias: not every classic
+            # hardcoded GUID is known to be listed in the classic catalogue.
             if catalogue_healthy and known_guids:
+                is_rubin = bool(set(dtypes) & {95, 97})
                 candidates = {
                     k
                     for k in (*_READ_DATAPOINTS, *_CONTROL_DATAPOINTS)
-                    if k in self._dp and _DP_TO_WKN.get(k) and self._dp[k].lower() not in known_guids
+                    if k in self._dp and (is_rubin or _DP_TO_WKN.get(k)) and self._dp[k].lower() not in known_guids
                 }
-                if candidates and set(dtypes) & {95, 97}:
+                if candidates and is_rubin:
                     self._unavailable = candidates
                     _LOGGER.warning(
                         "Kermi: %d datapoint(s) not in the device catalogue, skipping reads: %s "
