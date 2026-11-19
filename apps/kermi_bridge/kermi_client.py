@@ -222,6 +222,7 @@ _CONTROL_DATAPOINTS = [
 # surfaces as StatusCode != 0 cannot be mistaken for an unknown GUID.
 _UNCONFIRMED_BACKOFF_S = 3600.0
 _SESSION_OK_WINDOW_S = 600.0
+_MAX_BISECT_REQUESTS = 12  # cap on extra requests spent finding which rejected GUIDs are invalid
 
 
 class EnergyMode(IntEnum):
@@ -579,8 +580,10 @@ class KermiClient:
             data = await self._post("Datapoint/ReadValues", self._read_payload(keys))
             self._check_read_status(data)
         except KermiReadError as exc:
-            self._reject_extra(keys, exc)
-            return []
+            if not self._session_known_good():
+                _LOGGER.debug("Kermi: unconfirmed read rejected without a recent confirmed success: %s", exc)
+                return []
+            return await self._bisect_extra(keys)
         except KermiConnectionError as exc:
             if not confirmed_ok:
                 raise
@@ -590,23 +593,70 @@ class KermiClient:
             self._bad_until.pop(key, None)
         return list(data.get("ResponseData") or [])
 
-    def _reject_extra(self, keys: list[str], exc: KermiReadError) -> None:
-        """Back off rejected unconfirmed keys, but only if the session is known good (a confirmed read just worked)."""
-        now = self._clock()
-        if self._main_ok_at is None or now - self._main_ok_at > _SESSION_OK_WINDOW_S:
-            _LOGGER.debug(
-                "Kermi: unconfirmed read rejected without a recent confirmed success — not backing off: %s", exc
-            )
-            return
-        newly_bad = [k for k in keys if k not in self._bad_until]
+    def _session_known_good(self) -> bool:
+        """True if a confirmed read succeeded recently, so a rejection is about the GUIDs and not the session."""
+        return self._main_ok_at is not None and self._clock() - self._main_ok_at <= _SESSION_OK_WINDOW_S
+
+    def _mark_bad(self, keys: list[str], *, capped: bool = False) -> None:
+        """Back off ``keys``; WARN only for keys that were not already backing off (re-probes stay at DEBUG)."""
+        deadline = self._clock() + _UNCONFIRMED_BACKOFF_S
+        newly_bad = sorted(k for k in keys if k not in self._bad_until)
         for key in keys:
-            self._bad_until[key] = now + _UNCONFIRMED_BACKOFF_S
-        _LOGGER.log(
-            logging.WARNING if newly_bad else logging.DEBUG,
-            "Kermi: unconfirmed datapoint(s) rejected by the device, retrying in %d min: %s",
-            int(_UNCONFIRMED_BACKOFF_S // 60),
-            ", ".join(sorted(keys)),
-        )
+            self._bad_until[key] = deadline
+        if newly_bad:
+            _LOGGER.warning(
+                "Kermi: unconfirmed datapoint(s) rejected by the device, retrying in %d min: %s%s",
+                int(_UNCONFIRMED_BACKOFF_S // 60),
+                ", ".join(newly_bad),
+                " (bisection limit reached, not individually verified)" if capped else "",
+            )
+
+    async def _bisect_extra(self, keys: list[str]) -> list[dict]:
+        """Find which rejected ``keys`` the device really does not know by halving the batch.
+
+        Returns the items of every valid key; individually rejected keys (and, past the request cap, the unchecked
+        rest) go into ``_bad_until``. A network error stops the search without marking anything further.
+        """
+        items: list[dict] = []
+        bad: list[str] = []
+        capped: list[str] = []
+        budget = _MAX_BISECT_REQUESTS
+        aborted = False
+
+        async def probe(group: list[str]) -> None:
+            nonlocal budget, aborted
+            if aborted:
+                return
+            if len(group) == 1:  # a rejected singleton is the invalid key itself
+                bad.extend(group)
+                return
+            mid = len(group) // 2
+            for half in (group[:mid], group[mid:]):
+                if aborted:
+                    return
+                if budget <= 0:
+                    capped.extend(half)
+                    continue
+                budget -= 1
+                try:
+                    data = await self._post("Datapoint/ReadValues", self._read_payload(half))
+                    self._check_read_status(data)
+                except KermiReadError:
+                    await probe(half)
+                except KermiConnectionError as exc:
+                    _LOGGER.warning("Kermi: bisecting unconfirmed datapoints stopped: %s", exc)
+                    aborted = True
+                else:
+                    items.extend(data.get("ResponseData") or [])
+                    for key in half:
+                        self._bad_until.pop(key, None)
+
+        await probe(keys)
+        if bad:
+            self._mark_bad(bad)
+        if capped:
+            self._mark_bad(capped, capped=True)
+        return items
 
     @staticmethod
     def _check_read_status(data: dict) -> None:

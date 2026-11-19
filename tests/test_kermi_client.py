@@ -13,6 +13,7 @@ from kermi_bridge.kermi_client import (
     _CONTROL_DATAPOINTS,
     _DP,
     _DP_TO_WKN,
+    _MAX_BISECT_REQUESTS,
     _READ_DATAPOINTS,
     _TYPE_BOOL,
     _TYPE_FLOAT,
@@ -1531,6 +1532,109 @@ class TestUnconfirmedSplit:
         assert sensors.outside_temp == 1.0
         assert _DP[self.EMPTY_WKN_KEY] not in fake.sent[0]
         assert self.EMPTY_WKN_KEY in client._bad_until
+
+
+class TestBisectUnconfirmed:
+    """A rejected extra batch is bisected so only the truly invalid GUIDs back off."""
+
+    KEYS = [
+        "scop",
+        "outside_temp_avg",
+        "flow_temp_mk1",
+        "flow_temp_mk2",
+        "lifetime_heat_kwh",
+        "lifetime_electricity_kwh",
+        "electricity_heating_kwh",
+        "electricity_dhw_kwh",
+    ]
+
+    async def _setup(self, n: int, bad_keys: list[str]):
+        helper = TestUnconfirmedSplit()
+        keys = self.KEYS[:n]
+        client, fake, clock = await helper._connected(*keys, bad={_DP[k] for k in bad_keys})
+        for i, k in enumerate(keys):
+            fake.values[_DP[k]] = 10.0 + i
+        return client, fake, clock, keys
+
+    @pytest.mark.asyncio
+    async def test_one_invalid_among_six_keeps_the_other_five(self):
+        client, fake, _, keys = await self._setup(6, ["flow_temp_mk2"])
+
+        sensors = await client.read_sensors()
+
+        assert set(client._bad_until) == {"flow_temp_mk2"}
+        assert sensors.scop == 10.0 and sensors.outside_temp_avg == 11.0  # valid unconfirmed keys still read
+        assert sensors.flow_temp_mk2 is None
+        n = len(fake.sent)
+        await client.read_sensors()  # next poll: confirmed + the five valid keys, never the bad one
+        assert len(fake.sent) == n + 2
+        assert _DP["flow_temp_mk2"] not in fake.sent[-1] and len(fake.sent[-1]) == 5
+
+    @pytest.mark.asyncio
+    async def test_two_invalid_among_eight(self):
+        client, _, _, _ = await self._setup(8, ["scop", "electricity_dhw_kwh"])
+
+        sensors = await client.read_sensors()
+
+        assert set(client._bad_until) == {"scop", "electricity_dhw_kwh"}
+        assert sensors.flow_temp_mk1 == 12.0 and sensors.lifetime_electricity_kwh == 15.0
+
+    @pytest.mark.asyncio
+    async def test_all_invalid_are_marked_bad_within_the_request_cap(self):
+        client, fake, _, keys = await self._setup(6, self.KEYS[:6])
+
+        await client.read_sensors()
+
+        assert set(client._bad_until) == set(keys)
+        assert len(fake.sent) <= 2 + _MAX_BISECT_REQUESTS
+
+    @pytest.mark.asyncio
+    async def test_single_unconfirmed_key_needs_no_extra_requests(self):
+        client, fake, _, _ = await self._setup(1, ["scop"])
+
+        await client.read_sensors()
+
+        assert set(client._bad_until) == {"scop"}
+        assert len(fake.sent) == 2  # confirmed + the single-key extra
+
+    @pytest.mark.asyncio
+    async def test_cap_exceeded_marks_the_rest_bad_and_warns(self, monkeypatch, caplog):
+        monkeypatch.setattr("kermi_bridge.kermi_client._MAX_BISECT_REQUESTS", 3)
+        client, fake, _, keys = await self._setup(6, self.KEYS[:6])
+
+        await client.read_sensors()
+
+        assert len(fake.sent) <= 2 + 3
+        assert set(client._bad_until) == set(keys)
+        assert any("bisection limit" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+    @pytest.mark.asyncio
+    async def test_no_bisection_without_a_recent_confirmed_success(self):
+        helper = TestUnconfirmedSplit()
+        keys = self.KEYS[:4]
+        client, fake, clock = await helper._connected(*keys, bad={_DP[keys[0]]})
+
+        assert await client.read_values(keys) == {}  # extra-only: nothing confirmed, no session evidence
+        assert len(fake.sent) == 1 and client._bad_until == {}
+
+    @pytest.mark.asyncio
+    async def test_network_error_mid_bisection_stops_it_and_keeps_the_main_data(self):
+        client, fake, _, _ = await self._setup(6, ["flow_temp_mk2"])
+        calls = {"n": 0}
+        real = client._post
+
+        async def flaky(endpoint, payload):
+            calls["n"] += 1
+            if calls["n"] == 3:  # 1 confirmed, 2 whole extra batch (rejected), 3 first half
+                raise KermiConnectionError("timeout")
+            return await real(endpoint, payload)
+
+        client._post = flaky
+        sensors = await client.read_sensors()  # must not raise
+
+        assert sensors.outside_temp == 1.0
+        assert client._bad_until == {}
+        assert calls["n"] == 3  # bisection stopped at the failure
 
 
 class TestReadSensorsRubin:
