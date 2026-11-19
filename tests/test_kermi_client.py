@@ -1533,6 +1533,23 @@ class TestUnconfirmedSplit:
         assert _DP[self.EMPTY_WKN_KEY] not in fake.sent[0]
         assert self.EMPTY_WKN_KEY in client._bad_until
 
+    @pytest.mark.asyncio
+    async def test_network_error_streak_in_extra_logs_once_then_recovery(self, caplog):
+        caplog.set_level(logging.INFO)
+        client, fake, _ = await self._connected(self.MISSING_KEY, bad={_DP[self.MISSING_KEY]})
+        fake.raises = KermiConnectionError("HTTP 500")
+
+        for _ in range(3):
+            await client.read_sensors()
+        failures = [r for r in caplog.records if r.levelno == logging.WARNING and "failed" in r.getMessage()]
+        assert len(failures) == 1
+
+        fake.raises = None
+        fake.bad = set()
+        caplog.clear()
+        await client.read_sensors()
+        assert any("recovered" in r.getMessage() for r in caplog.records)
+
 
 class TestBisectUnconfirmed:
     """A rejected extra batch is bisected so only the truly invalid GUIDs back off."""
@@ -1605,7 +1622,7 @@ class TestBisectUnconfirmed:
         await client.read_sensors()
 
         assert len(fake.sent) <= 2 + 3
-        assert set(client._bad_until) == set(keys)
+        assert 0 < len(client._bad_until) < len(keys)  # proven-bad keys back off; the unchecked rest does not
         assert any("bisection limit" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
 
     @pytest.mark.asyncio
@@ -1635,6 +1652,35 @@ class TestBisectUnconfirmed:
         assert sensors.outside_temp == 1.0
         assert client._bad_until == {}
         assert calls["n"] == 3  # bisection stopped at the failure
+
+    @pytest.mark.asyncio
+    async def test_capped_search_converges_over_polls_without_losing_valid_keys(self):
+        helper = TestUnconfirmedSplit()
+        ordered = [k for k in _READ_DATAPOINTS if k in _DP]
+        missing = ordered[8:32]  # 24 unconfirmed sensor keys, default request cap
+        bad_keys = [ordered[12], ordered[27]]
+        client, fake, _ = await helper._connected(*missing, bad={_DP[k] for k in bad_keys})
+        valid = {_DP[k] for k in missing if k not in bad_keys}
+
+        seen: set[str] = set()
+        polls = 0
+        while not valid <= seen and polls < 6:
+            raw = await client.read_sensors_raw()
+            seen |= {i["DatapointConfigId"] for i in raw["ResponseData"]}
+            polls += 1
+
+        assert valid <= seen, f"{len(valid - seen)} valid keys still unread after {polls} polls"
+        assert set(client._bad_until) == set(bad_keys)
+
+    @pytest.mark.asyncio
+    async def test_right_half_of_a_rejected_batch_is_not_sent_when_the_left_half_succeeded(self):
+        client, fake, _, _ = await self._setup(4, ["flow_temp_mk2"])  # the last of the four extra keys
+
+        await client.read_sensors()
+
+        # confirmed, whole extra batch, left half (ok), [key3 ok], [key4 rejected]; the 2-key right half is inferred
+        assert len(fake.sent) == 5
+        assert set(client._bad_until) == {"flow_temp_mk2"}
 
 
 class TestReadSensorsRubin:

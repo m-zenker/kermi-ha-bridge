@@ -359,6 +359,8 @@ class KermiClient:
         self._bad_until: dict[str, float] = {}  # unconfirmed dp_key → clock deadline while the device rejects it
         self._main_ok_at: float | None = None  # clock time of the last successful confirmed ReadValues
         self._clock: Callable[[], float] = time.monotonic
+        self._extra_failing = False  # a network/HTTP error streak in the extra request is being logged once
+        self._cap_warned = False  # the bisection-limit warning was already logged on this connection
         self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
         self._login_epoch = 0  # bumped after every successful re-login
 
@@ -391,6 +393,8 @@ class KermiClient:
         self._unconfirmed = set()
         self._bad_until = {}
         self._main_ok_at = None
+        self._extra_failing = False
+        self._cap_warned = False
         for device in devices:
             dtype = device.get("DeviceType", 0)
             if dtype != 0:
@@ -587,8 +591,16 @@ class KermiClient:
         except KermiConnectionError as exc:
             if not confirmed_ok:
                 raise
-            _LOGGER.warning("Kermi: read of unconfirmed datapoints failed: %s", exc)
+            _LOGGER.log(
+                logging.DEBUG if self._extra_failing else logging.WARNING,
+                "Kermi: read of unconfirmed datapoints failed: %s",
+                exc,
+            )
+            self._extra_failing = True
             return []
+        if self._extra_failing:
+            _LOGGER.info("Kermi: reads of unconfirmed datapoints recovered")
+            self._extra_failing = False
         for key in keys:
             self._bad_until.pop(key, None)
         return list(data.get("ResponseData") or [])
@@ -597,25 +609,25 @@ class KermiClient:
         """True if a confirmed read succeeded recently, so a rejection is about the GUIDs and not the session."""
         return self._main_ok_at is not None and self._clock() - self._main_ok_at <= _SESSION_OK_WINDOW_S
 
-    def _mark_bad(self, keys: list[str], *, capped: bool = False) -> None:
-        """Back off ``keys``; WARN only for keys that were not already backing off (re-probes stay at DEBUG)."""
+    def _mark_bad(self, keys: list[str]) -> None:
+        """Back off ``keys``; WARN only for keys that were not already backing off (re-probes log at DEBUG)."""
         deadline = self._clock() + _UNCONFIRMED_BACKOFF_S
         newly_bad = sorted(k for k in keys if k not in self._bad_until)
         for key in keys:
             self._bad_until[key] = deadline
-        if newly_bad:
-            _LOGGER.warning(
-                "Kermi: unconfirmed datapoint(s) rejected by the device, retrying in %d min: %s%s",
-                int(_UNCONFIRMED_BACKOFF_S // 60),
-                ", ".join(newly_bad),
-                " (bisection limit reached, not individually verified)" if capped else "",
-            )
+        _LOGGER.log(
+            logging.WARNING if newly_bad else logging.DEBUG,
+            "Kermi: unconfirmed datapoint(s) rejected by the device, retrying in %d min: %s",
+            int(_UNCONFIRMED_BACKOFF_S // 60),
+            ", ".join(newly_bad or sorted(keys)),
+        )
 
     async def _bisect_extra(self, keys: list[str]) -> list[dict]:
         """Find which rejected ``keys`` the device really does not know by halving the batch.
 
-        Returns the items of every valid key; individually rejected keys (and, past the request cap, the unchecked
-        rest) go into ``_bad_until``. A network error stops the search without marking anything further.
+        Returns the items of every valid key; individually rejected keys go into ``_bad_until``. Keys left unchecked
+        by the request cap are not backed off (the next poll resumes the search); a network error stops the search
+        without marking anything further.
         """
         items: list[dict] = []
         bad: list[str] = []
@@ -631,9 +643,13 @@ class KermiClient:
                 bad.extend(group)
                 return
             mid = len(group) // 2
-            for half in (group[:mid], group[mid:]):
+            left_ok = False
+            for idx, half in enumerate((group[:mid], group[mid:])):
                 if aborted:
                     return
+                if idx == 1 and left_ok and len(half) > 1:
+                    await probe(half)  # the group was rejected and its left half was fine: the bad key is in here
+                    continue
                 if budget <= 0:
                     capped.extend(half)
                     continue
@@ -647,6 +663,7 @@ class KermiClient:
                     _LOGGER.warning("Kermi: bisecting unconfirmed datapoints stopped: %s", exc)
                     aborted = True
                 else:
+                    left_ok = left_ok or idx == 0
                     items.extend(data.get("ResponseData") or [])
                     for key in half:
                         self._bad_until.pop(key, None)
@@ -655,7 +672,13 @@ class KermiClient:
         if bad:
             self._mark_bad(bad)
         if capped:
-            self._mark_bad(capped, capped=True)
+            # Not proven bad, so no backoff: found-bad keys drop out of the next poll's batch and the search resumes.
+            _LOGGER.log(
+                logging.DEBUG if self._cap_warned else logging.WARNING,
+                "Kermi: bisection limit reached, %d unconfirmed datapoint(s) unverified this poll (retried next poll)",
+                len(capped),
+            )
+            self._cap_warned = True
         return items
 
     @staticmethod
