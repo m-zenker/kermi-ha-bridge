@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import IntEnum
@@ -215,6 +217,13 @@ _CONTROL_DATAPOINTS = [
 ]
 
 
+# Datapoints the device catalogue does not confirm are read in a separate ReadValues request (issue #5). Invalid ones
+# back off per key; the backoff only starts when a confirmed batch succeeded recently, so a session problem that
+# surfaces as StatusCode != 0 cannot be mistaken for an unknown GUID.
+_UNCONFIRMED_BACKOFF_S = 3600.0
+_SESSION_OK_WINDOW_S = 600.0
+
+
 class EnergyMode(IntEnum):
     """Heat pump energy mode — controls setpoint offset per heating circuit."""
 
@@ -345,7 +354,10 @@ class KermiClient:
         self._dp_dtype: dict[str, int] = {}  # dp_key → DeviceType (set at connect)
         self._dtype_device: dict[int, str] = {}  # DeviceType → first DeviceId (set at connect)
         self._dp_device: dict[str, str] = {}  # dp_key → specific DeviceId (overrides dtype routing)
-        self._unavailable: set[str] = set()  # read dp_keys whose GUID the device catalogue does not list
+        self._unconfirmed: set[str] = set()  # read/control dp_keys whose GUID a healthy catalogue does not list
+        self._bad_until: dict[str, float] = {}  # unconfirmed dp_key → clock deadline while the device rejects it
+        self._main_ok_at: float | None = None  # clock time of the last successful confirmed ReadValues
+        self._clock: Callable[[], float] = time.monotonic
         self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
         self._login_epoch = 0  # bumped after every successful re-login
 
@@ -375,7 +387,9 @@ class KermiClient:
         self._dp_dtype = {}
         self._dtype_device = {}
         self._dp_device = {}
-        self._unavailable = set()
+        self._unconfirmed = set()
+        self._bad_until = {}
+        self._main_ok_at = None
         for device in devices:
             dtype = device.get("DeviceType", 0)
             if dtype != 0:
@@ -439,6 +453,8 @@ class KermiClient:
                         continue
                     wkn = cfg.get("WellKnownName")
                     guid = cfg.get("DatapointConfigId")
+                    if not isinstance(guid, str):
+                        guid = None
                     if guid:
                         known_guids.add(guid.lower())
                     if wkn and guid:
@@ -485,31 +501,23 @@ class KermiClient:
                 len(_DP_TO_WKN),
             )
 
-            # A device rejects a whole ReadValues batch if it does not know one GUID (issue #5). Rubin catalogues are
-            # authoritative, so every GUID absent from a healthy one is skipped on reads, including classic-only GUIDs
-            # with no WKN alias. Classic units only log them, and only for keys that have a WKN alias: not every classic
-            # hardcoded GUID is known to be listed in the classic catalogue.
+            # A device rejects a whole ReadValues batch if it does not know one GUID (issue #5). GUIDs a healthy
+            # catalogue does not list are read in a separate batch, so a rejection cannot hit the confirmed sensors.
             if catalogue_healthy and known_guids:
-                is_rubin = bool(set(dtypes) & {95, 97})
-                candidates = {
+                self._unconfirmed = {
                     k
                     for k in (*_READ_DATAPOINTS, *_CONTROL_DATAPOINTS)
-                    if k in self._dp and (is_rubin or _DP_TO_WKN.get(k)) and self._dp[k].lower() not in known_guids
+                    if k in self._dp and self._dp[k].lower() not in known_guids
                 }
-                if candidates and is_rubin:
-                    self._unavailable = candidates
-                    _LOGGER.warning(
-                        "Kermi: %d datapoint(s) not in the device catalogue, skipping reads: %s "
-                        "(DeviceType 0 is not consulted)",
-                        len(candidates),
-                        ", ".join(sorted(candidates)),
-                    )
-                elif candidates:
+                if self._unconfirmed:
                     _LOGGER.info(
-                        "Kermi: %d datapoint(s) absent from the device catalogue (reads unchanged): %s",
-                        len(candidates),
-                        ", ".join(sorted(candidates)),
+                        "Kermi: %d datapoint(s) not confirmed by the device catalogue, read separately "
+                        "(DeviceType 0 is not consulted): %s",
+                        len(self._unconfirmed),
+                        ", ".join(sorted(self._unconfirmed)),
                     )
+            else:
+                _LOGGER.info("Kermi: device catalogue unhealthy or empty — not classifying datapoints")
         except Exception as exc:
             _LOGGER.warning("Kermi: WKN GUID resolution failed (%s) — using hardcoded GUIDs", exc)
 
@@ -532,25 +540,73 @@ class KermiClient:
         return self._parse_sensors(data)
 
     async def read_sensors_raw(self) -> dict:
-        """Return the raw ReadValues API response without parsing.
+        """Return the raw ReadValues response without parsing, with the items of every request merged.
 
-        Useful for diagnostics: the response reveals whether datapoint GUIDs
-        match and what the device actually returns.
+        Useful for diagnostics. Datapoints the catalogue does not confirm are read in a separate request; if the
+        device rejects it, its items are simply absent here (see the WARNING in the log).
         """
         await self._ensure_connected()
-        payload = {
-            "DatapointValues": [
-                {
-                    "DatapointConfigId": self._dp[name],
-                    "DeviceId": self._device_for(name),
-                }
-                for name in _READ_DATAPOINTS
-                if self._dp.get(name) is not None and name not in self._unavailable
-            ]
-        }
-        data = await self._post("Datapoint/ReadValues", payload)
-        self._check_read_status(data)
-        return data
+        main, items = await self._read_items(_READ_DATAPOINTS)
+        return {**main, "ResponseData": items}
+
+    def _read_payload(self, keys: list[str]) -> dict:
+        return {"DatapointValues": [{"DatapointConfigId": self._dp[k], "DeviceId": self._device_for(k)} for k in keys]}
+
+    async def _read_items(self, keys: list[str]) -> tuple[dict, list[dict]]:
+        """Read ``keys``: confirmed GUIDs in one request (errors propagate), unconfirmed ones in a second.
+
+        Returns the confirmed response dict (``{"StatusCode": 0, "ResponseData": []}`` if none was sent) and the
+        merged ``ResponseData`` items. The second request only runs for keys that are not backing off.
+        """
+        now = self._clock()
+        present = [k for k in keys if self._dp.get(k) is not None]
+        confirmed = [k for k in present if k not in self._unconfirmed]
+        extra = [k for k in present if k in self._unconfirmed and self._bad_until.get(k, 0.0) <= now]
+        main: dict = {"StatusCode": 0, "ResponseData": []}
+        items: list[dict] = []
+        if confirmed:
+            main = await self._post("Datapoint/ReadValues", self._read_payload(confirmed))
+            self._check_read_status(main)
+            items = list(main.get("ResponseData") or [])
+            self._main_ok_at = self._clock()
+        if extra:
+            items += await self._read_extra(extra, confirmed_ok=bool(confirmed))
+        return main, items
+
+    async def _read_extra(self, keys: list[str], *, confirmed_ok: bool) -> list[dict]:
+        """Read unconfirmed keys; a rejection costs only these keys (never raises KermiReadError)."""
+        try:
+            data = await self._post("Datapoint/ReadValues", self._read_payload(keys))
+            self._check_read_status(data)
+        except KermiReadError as exc:
+            self._reject_extra(keys, exc)
+            return []
+        except KermiConnectionError as exc:
+            if not confirmed_ok:
+                raise
+            _LOGGER.warning("Kermi: read of unconfirmed datapoints failed: %s", exc)
+            return []
+        for key in keys:
+            self._bad_until.pop(key, None)
+        return list(data.get("ResponseData") or [])
+
+    def _reject_extra(self, keys: list[str], exc: KermiReadError) -> None:
+        """Back off rejected unconfirmed keys, but only if the session is known good (a confirmed read just worked)."""
+        now = self._clock()
+        if self._main_ok_at is None or now - self._main_ok_at > _SESSION_OK_WINDOW_S:
+            _LOGGER.debug(
+                "Kermi: unconfirmed read rejected without a recent confirmed success — not backing off: %s", exc
+            )
+            return
+        newly_bad = [k for k in keys if k not in self._bad_until]
+        for key in keys:
+            self._bad_until[key] = now + _UNCONFIRMED_BACKOFF_S
+        _LOGGER.log(
+            logging.WARNING if newly_bad else logging.DEBUG,
+            "Kermi: unconfirmed datapoint(s) rejected by the device, retrying in %d min: %s",
+            int(_UNCONFIRMED_BACKOFF_S // 60),
+            ", ".join(sorted(keys)),
+        )
 
     @staticmethod
     def _check_read_status(data: dict) -> None:
@@ -567,15 +623,11 @@ class KermiClient:
         Raises :class:`KermiReadError` when the device answers StatusCode != 0.
         """
         await self._ensure_connected()
-        keys = [k for k in dp_keys if self._dp.get(k) is not None and k not in self._unavailable]
+        keys = [k for k in dp_keys if self._dp.get(k) is not None]
         if not keys:
             return {}
-        payload = {
-            "DatapointValues": [{"DatapointConfigId": self._dp[k], "DeviceId": self._device_for(k)} for k in keys]
-        }
-        data = await self._post("Datapoint/ReadValues", payload)
-        self._check_read_status(data)
-        by_id = {item.get("DatapointConfigId"): item.get("Value") for item in data.get("ResponseData") or []}
+        _, items = await self._read_items(keys)
+        by_id = {item.get("DatapointConfigId"): item.get("Value") for item in items}
         return {k: by_id[self._dp[k]] for k in keys if by_id.get(self._dp[k]) is not None}
 
     async def read_control(self) -> dict[str, Any]:
