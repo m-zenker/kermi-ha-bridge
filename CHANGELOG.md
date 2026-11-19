@@ -20,11 +20,13 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - The DHW one-shot is not verified.
 
 ### Fixed
-- Issue #5: a heat pump that does not know one of the bridge's hardcoded read GUIDs rejects the whole `ReadValues` batch (`EX_LO_DATAPOINT_005`), which left every sensor unavailable. On Rubin firmware (DeviceType 95/97), `_resolve_guids` now skips read datapoints whose GUID is missing from the device's live catalogue and logs one warning naming them; all other sensors keep working. This includes classic-only GUIDs that have no WKN alias (`evu_status`, `wez1_status`, `wez2_status`, `global_alarm`, `alarm_number`, `fan_power`), which would otherwise stay in every Rubin batch. On classic firmware the same check only logs at INFO (and only for keys with a WKN alias) and still reads everything, because it is not known that every classic hardcoded GUID is listed in the catalogue. Nothing is skipped when any catalogue fetch failed, returned an error status, or came back empty. `_dp` is unchanged, so writes to a skipped key still send its GUID; its write readback is recorded as `unverifiable`.
-- The reactive retry for a GUID that is in the catalogue but still rejected is not included: it needs the real `ExceptionData` payload from the reporter.
+- Issue #5: a heat pump that does not know one of the bridge's hardcoded read GUIDs rejects the whole `ReadValues` batch (`EX_LO_DATAPOINT_005`), which left every sensor unavailable. `_resolve_guids` now classifies read/control datapoints whose GUID a healthy live catalogue does not list as *unconfirmed* and reads them in a **separate** `ReadValues` request after the confirmed one, so a rejection can no longer affect the confirmed sensors. This works the same on classic and Rubin firmware; a valid GUID that is merely unlisted (e.g. classic datapoints with no WKN alias, or ones that only exist on DeviceType 0, which is not consulted) is still read.
+- When the separate request is rejected, the batch is bisected (at most 12 extra requests) to find the invalid GUIDs; only those back off, per key, for one hour, and valid unconfirmed datapoints keep updating. The backoff only starts if a confirmed read succeeded within the last 10 minutes, so a session problem reported through `StatusCode` is not mistaken for an unknown GUID. Control reads and write verification are never suppressed by a sensor rejection, and vice versa. Datapoints that are backing off stay `unavailable`; their write readback is `unverifiable`. Cost: one extra `ReadValues` request per poll on devices that have unconfirmed datapoints.
+- Nothing is classified (one request, as before) when any catalogue fetch failed, returned an error status, or came back empty; an INFO line says so.
+- Not covered: a GUID that *is* listed in the catalogue but still rejected stays in the confirmed batch and fails it as a whole. A reactive retry for that case needs the real `ExceptionData` payload from the reporter and is a follow-up. `diagnose_kermi.py` still sends its own hardcoded batch.
 
 ### Tests
-- Full suite: 338 passed.
+- Full suite: 355 passed.
 
 ## [0.14.0] — 2026-10-02
 

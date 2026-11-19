@@ -306,7 +306,8 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (show `unava
 | `sensor.kermi_bridge_status` = `auth_error` | Wrong password or x-center blocked the session — check unit sticker |
 | `sensor.kermi_bridge_status` = `unavailable` | Host unreachable; check IP and `nc -zv <ip> 80` |
 | All sensors `unavailable` after poll | Device ID mismatch; try omitting `device_id` to force auto-discovery |
-| Log warning `N datapoint(s) not in the device catalogue, skipping reads: …` | Expected on Rubin firmware: the device does not list those datapoints, so the bridge no longer asks for them (asking would make it reject every read). The listed sensors stay `unavailable`; all others keep working. Open an issue with the listed names and your firmware if you expected them to exist. |
+| Log info `N datapoint(s) not confirmed by the device catalogue, read separately: …` | Informational. The device does not list those datapoints (DeviceType 0 is not consulted), so the bridge reads them in a second request that cannot affect the other sensors. This costs one extra request per poll. |
+| Log warning `unconfirmed datapoint(s) rejected by the device, retrying in 60 min: …` | The device really does not know those datapoints. They stay `unavailable` and are retried hourly; every other sensor is unaffected. Open an issue with the listed names and your firmware if you expected them to exist. |
 | Rubin-only sensors always `unavailable` | x-center is running classic firmware — this is expected; those sensors only exist on Rubin/x-change dynamic pro firmware |
 | Bridge not appearing in HA at all | AppDaemon log error — check `em_config_path` in `apps.yaml` is an absolute path and the file exists |
 | MQTT entities not appearing | `mqtt_discovery: true` is set but no MQTT broker is configured in AppDaemon — check AppDaemon's `appdaemon.yaml` for a `plugins.MQTT` block |
