@@ -345,6 +345,7 @@ class KermiClient:
         self._dp_dtype: dict[str, int] = {}  # dp_key → DeviceType (set at connect)
         self._dtype_device: dict[int, str] = {}  # DeviceType → first DeviceId (set at connect)
         self._dp_device: dict[str, str] = {}  # dp_key → specific DeviceId (overrides dtype routing)
+        self._unavailable: set[str] = set()  # read dp_keys whose GUID the device catalogue does not list
         self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
         self._login_epoch = 0  # bumped after every successful re-login
 
@@ -374,6 +375,7 @@ class KermiClient:
         self._dp_dtype = {}
         self._dtype_device = {}
         self._dp_device = {}
+        self._unavailable = set()
         for device in devices:
             dtype = device.get("DeviceType", 0)
             if dtype != 0:
@@ -418,17 +420,27 @@ class KermiClient:
             dtypes = sorted({d.get("DeviceType", 0) for d in devices} - {0})
             wkn_to_guid: dict[str, str] = {}
             wkn_to_dtype: dict[str, int] = {}
+            known_guids: set[str] = set()  # every catalogue GUID, WKN or not
+            catalogue_healthy = True  # False if any DeviceType's catalogue is missing, errored or empty
 
             for dtype in dtypes:
                 try:
                     data = await self._post("Datapoint/GetConfigsByDeviceType", {"DeviceType": dtype})
-                    configs = data.get("ResponseData") or []
                 except KermiError as exc:
                     _LOGGER.warning("Kermi: GetConfigsByDeviceType(%s) failed: %s", dtype, exc)
+                    catalogue_healthy = False
                     continue
+                configs = data.get("ResponseData")
+                if data.get("StatusCode", 0) != 0 or not isinstance(configs, list) or not configs:
+                    catalogue_healthy = False
+                    configs = configs if isinstance(configs, list) else []
                 for cfg in configs:
+                    if not isinstance(cfg, dict):
+                        continue
                     wkn = cfg.get("WellKnownName")
                     guid = cfg.get("DatapointConfigId")
+                    if guid:
+                        known_guids.add(guid.lower())
                     if wkn and guid:
                         wkn_to_guid[wkn] = guid.lower()
                         wkn_to_dtype[wkn] = dtype
@@ -472,6 +484,30 @@ class KermiClient:
                 resolved,
                 len(_DP_TO_WKN),
             )
+
+            # A device rejects a whole ReadValues batch if it does not know one GUID (issue #5). Rubin catalogues are
+            # authoritative, so GUIDs absent from a healthy one are skipped on reads. Classic units only log them: not
+            # every classic hardcoded GUID is known to be listed. Keys without a WKN alias are never touched.
+            if catalogue_healthy and known_guids:
+                candidates = {
+                    k
+                    for k in (*_READ_DATAPOINTS, *_CONTROL_DATAPOINTS)
+                    if k in self._dp and _DP_TO_WKN.get(k) and self._dp[k].lower() not in known_guids
+                }
+                if candidates and set(dtypes) & {95, 97}:
+                    self._unavailable = candidates
+                    _LOGGER.warning(
+                        "Kermi: %d datapoint(s) not in the device catalogue, skipping reads: %s "
+                        "(DeviceType 0 is not consulted)",
+                        len(candidates),
+                        ", ".join(sorted(candidates)),
+                    )
+                elif candidates:
+                    _LOGGER.info(
+                        "Kermi: %d datapoint(s) absent from the device catalogue (reads unchanged): %s",
+                        len(candidates),
+                        ", ".join(sorted(candidates)),
+                    )
         except Exception as exc:
             _LOGGER.warning("Kermi: WKN GUID resolution failed (%s) — using hardcoded GUIDs", exc)
 
@@ -507,7 +543,7 @@ class KermiClient:
                     "DeviceId": self._device_for(name),
                 }
                 for name in _READ_DATAPOINTS
-                if self._dp.get(name) is not None
+                if self._dp.get(name) is not None and name not in self._unavailable
             ]
         }
         data = await self._post("Datapoint/ReadValues", payload)
@@ -529,7 +565,7 @@ class KermiClient:
         Raises :class:`KermiReadError` when the device answers StatusCode != 0.
         """
         await self._ensure_connected()
-        keys = [k for k in dp_keys if self._dp.get(k) is not None]
+        keys = [k for k in dp_keys if self._dp.get(k) is not None and k not in self._unavailable]
         if not keys:
             return {}
         payload = {

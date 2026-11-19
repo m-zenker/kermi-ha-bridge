@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,6 +13,7 @@ from kermi_bridge.kermi_client import (
     _CONTROL_DATAPOINTS,
     _DP,
     _DP_TO_WKN,
+    _READ_DATAPOINTS,
     _TYPE_BOOL,
     _TYPE_FLOAT,
     _TYPE_INT,
@@ -1175,6 +1177,214 @@ class TestResolveGuids:
 
 
 # ── Rubin sensor parsing ──────────────────────────────────────────────────────
+
+
+class TestUnknownGuidPruning:
+    """Read datapoints missing from a healthy device catalogue are skipped on Rubin, only logged on classic."""
+
+    MISSING_KEY = "scop"  # non-empty WKN list; not in any Rubin fixture catalogue
+    EXEMPT_KEY = "evu_status"  # empty WKN list: never pruned
+    DUMMY_GUID = "00000000-aaaa-bbbb-cccc-000000000001"
+
+    @staticmethod
+    def _catalogue(guids: list[str]) -> dict:
+        """A healthy catalogue with no WellKnownName, so nothing is WKN-resolved and keys keep hardcoded GUIDs."""
+        return {"StatusCode": 0, "ResponseData": [{"DatapointConfigId": g, "WellKnownName": None} for g in guids]}
+
+    @staticmethod
+    def _all_guids_except(*keys: str) -> list[str]:
+        skip = {_DP[k] for k in keys}
+        return [g for g in _DP.values() if g not in skip]
+
+    def _client(self, devices: dict, *catalogues: dict) -> KermiClient:
+        session = _FakeSession(
+            post=[_mock_response(LOGIN_OK), *[_mock_response(c) for c in catalogues]],
+            get=[_mock_response(devices)],
+        )
+        return _client_with_session(session)
+
+    def _rubin_client(self, *missing: str) -> KermiClient:
+        # DeviceTypes are fetched sorted: 95 first (dummy entry keeps it healthy), then 97 (carries every GUID).
+        return self._client(
+            DEVICES_RUBIN,
+            self._catalogue([self.DUMMY_GUID]),
+            self._catalogue(self._all_guids_except(*missing)),
+        )
+
+    @staticmethod
+    async def _read_payload(client: KermiClient) -> dict:
+        sent: list[dict] = []
+
+        async def _capture(endpoint, payload):
+            sent.append(payload)
+            return {"ResponseData": [], "StatusCode": 0}
+
+        client._post = _capture
+        await client.read_sensors_raw()
+        return sent[0]
+
+    @pytest.mark.asyncio
+    async def test_rubin_missing_guid_is_pruned_and_the_rest_still_sent(self):
+        client = self._rubin_client(self.MISSING_KEY)
+        await client.connect()
+
+        assert client._unavailable == {self.MISSING_KEY}
+        sent = {v["DatapointConfigId"] for v in (await self._read_payload(client))["DatapointValues"]}
+        expected = {client._dp[k] for k in _READ_DATAPOINTS if k in client._dp and k != self.MISSING_KEY}
+        assert sent == expected
+        assert client._dp[self.MISSING_KEY] == _DP[self.MISSING_KEY]  # _dp untouched
+
+    @pytest.mark.asyncio
+    async def test_classic_missing_guid_is_logged_not_pruned(self, caplog):
+        caplog.set_level(logging.INFO)
+        client = self._client(DEVICES_RESPONSE, self._catalogue(self._all_guids_except(self.MISSING_KEY)))
+        await client.connect()
+
+        assert client._unavailable == set()
+        assert self.MISSING_KEY in caplog.text
+        sent = {v["DatapointConfigId"] for v in (await self._read_payload(client))["DatapointValues"]}
+        assert _DP[self.MISSING_KEY] in sent
+
+    @pytest.mark.asyncio
+    async def test_empty_wkn_key_is_never_pruned(self):
+        client = self._rubin_client(self.EXEMPT_KEY)
+        await client.connect()
+
+        assert _DP_TO_WKN[self.EXEMPT_KEY] == []
+        assert self.EXEMPT_KEY not in client._unavailable
+        sent = {v["DatapointConfigId"] for v in (await self._read_payload(client))["DatapointValues"]}
+        assert _DP[self.EXEMPT_KEY] in sent
+
+    @pytest.mark.asyncio
+    async def test_wkn_resolved_key_survives_alongside_a_pruned_hardcoded_key(self):
+        session = _FakeSession(
+            post=[_mock_response(LOGIN_OK), _mock_response(CONFIGS_RUBIN_DT95), _mock_response(CONFIGS_RUBIN_DT97)],
+            get=[_mock_response(DEVICES_RUBIN)],
+        )
+        client = _client_with_session(session)
+        await client.connect()
+
+        assert client._dp["hp_state"] == "f3966fa2-a25e-4cfe-a360-4749a0c5c1e0"  # resolved via Rubin WKN
+        assert "hp_state" not in client._unavailable
+        assert self.MISSING_KEY in client._unavailable
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["raises", "status", "non_list", "empty"])
+    async def test_unhealthy_catalogue_fetch_prunes_nothing(self, bad):
+        healthy = self._catalogue(self._all_guids_except(self.MISSING_KEY))  # would prune MISSING_KEY if trusted
+        broken = {
+            "status": {"StatusCode": 5, "ResponseData": None},
+            "non_list": {"StatusCode": 0, "ResponseData": "x"},
+            "empty": {"StatusCode": 0, "ResponseData": []},
+        }
+
+        async def _post(endpoint, payload):
+            if payload["DeviceType"] == 95:
+                return healthy
+            if bad == "raises":
+                raise KermiConnectionError("catalogue unreachable")
+            return broken[bad]
+
+        client = _client_with_session(_FakeSession())
+        client._post = _post
+        client._dp = dict(_DP)
+        await client._resolve_guids(DEVICES_RUBIN["ResponseData"])
+
+        assert client._unavailable == set()
+
+    @pytest.mark.asyncio
+    async def test_uppercase_hardcoded_guid_matches_case_insensitively(self, monkeypatch):
+        monkeypatch.setitem(_DP, "buffer_temp", _DP["buffer_temp"].upper())
+        client = self._client(
+            DEVICES_RUBIN,
+            self._catalogue([self.DUMMY_GUID]),
+            self._catalogue([g.lower() for g in _DP.values()]),
+        )
+        await client.connect()
+
+        assert client._unavailable == set()
+
+    @pytest.mark.asyncio
+    async def test_reconnect_rebuilds_unavailable(self):
+        # connect() twice WITHOUT close(): a closed _FakeSession would make connect() open a real aiohttp session.
+        dummy = self._catalogue([self.DUMMY_GUID])
+        session = _FakeSession(
+            post=[
+                _mock_response(LOGIN_OK),
+                _mock_response(dummy),
+                _mock_response(self._catalogue(self._all_guids_except(self.MISSING_KEY))),
+                _mock_response(LOGIN_OK),
+                _mock_response(dummy),
+                _mock_response(self._catalogue(self._all_guids_except())),
+            ],
+            get=[_mock_response(DEVICES_RUBIN), _mock_response(DEVICES_RUBIN)],
+        )
+        client = _client_with_session(session)
+
+        await client.connect()
+        assert self.MISSING_KEY in client._unavailable
+        await client.connect()
+        assert self.MISSING_KEY not in client._unavailable
+
+    @pytest.mark.asyncio
+    async def test_pruned_control_key_can_still_be_written(self):
+        client = self._rubin_client("quiet_mode")
+        await client.connect()
+        assert "quiet_mode" in client._unavailable
+
+        sent: list[dict] = []
+
+        async def _capture(endpoint, payload):
+            sent.append(payload)
+            return _make_write_response(0)
+
+        client._post = _capture
+        await client.set_quiet_mode(True)
+
+        assert sent[0]["DatapointValues"][0]["DatapointConfigId"] == _DP["quiet_mode"]
+
+    @pytest.mark.asyncio
+    async def test_read_values_skips_unavailable_keys(self):
+        client = _client_with_session(_FakeSession(), device_id=DEVICE_ID)
+        client._connected = True
+        client._unavailable = {"dhw_setpoint"}
+        client._post = AsyncMock(side_effect=AssertionError("no request expected"))
+
+        assert await client.read_values(["dhw_setpoint"]) == {}
+
+    @pytest.mark.asyncio
+    async def test_pruned_key_parses_to_none_and_others_parse(self):
+        client = self._rubin_client(self.MISSING_KEY)
+        await client.connect()
+        assert client._unavailable == {self.MISSING_KEY}
+
+        sent: list[dict] = []
+
+        async def _post(endpoint, payload):
+            sent.append(payload)
+            return _make_read_response({"outside_temp": 7.5})
+
+        client._post = _post
+        sensors = await client.read_sensors()
+
+        assert _DP[self.MISSING_KEY] not in {v["DatapointConfigId"] for v in sent[0]["DatapointValues"]}
+        assert sensors.outside_temp == 7.5
+        assert sensors.scop is None
+
+    @pytest.mark.asyncio
+    async def test_warning_lists_pruned_keys_and_is_silent_when_nothing_pruned(self, caplog):
+        caplog.set_level(logging.INFO)
+        client = self._rubin_client(self.MISSING_KEY)
+        await client.connect()
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert self.MISSING_KEY in warnings[0].getMessage()
+
+        caplog.clear()
+        client = self._rubin_client()
+        await client.connect()
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+        assert client._unavailable == set()
 
 
 class TestReadSensorsRubin:
