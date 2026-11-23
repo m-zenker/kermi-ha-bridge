@@ -2662,12 +2662,29 @@ class TestRubinProMappings:
         assert [r for r in caplog.records if PROBATION_INFO in r.getMessage()]
 
     @pytest.mark.asyncio
-    async def test_probation_not_applied_when_catalogue_unhealthy(self):
-        client = self._client(DEVICES_RUBIN_PRO, dt97=CONFIGS_EMPTY)
+    @pytest.mark.parametrize("case", ["unhealthy_catalogue", "classification_raises"])
+    async def test_probation_applied_without_classification(self, case, monkeypatch):
+        if case == "classification_raises":
+            import kermi_bridge.kermi_client as kc
+
+            monkeypatch.setattr(kc, "_CONTROL_DATAPOINTS", None)  # (*_READ, *None) raises inside classification
+            client = self._client(DEVICES_RUBIN_PRO)
+        else:
+            client = self._client(DEVICES_RUBIN_PRO, dt97=CONFIGS_EMPTY)
         await client.connect()
 
+        rerouted = {"buffer_temp", "heating_setpoint"}
         assert client._device_for("buffer_temp") == DEVICE_ID_PRO_HEATING
-        assert client._unconfirmed == set()
+        assert rerouted <= client._probation
+        assert client._unconfirmed == client._probation  # nothing else is classified without a healthy catalogue
+
+        fake = _ReadFake()
+        client._post = fake
+        await client.read_sensors()
+        moved = {client._dp[k] for k in rerouted}
+        assert len(fake.sent) == 2
+        assert not moved & set(fake.sent[0])  # confirmed batch never carries a re-routed key
+        assert moved <= set(fake.sent[1])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["005_named", "005_unnamed", "other_named", "other_unnamed"])

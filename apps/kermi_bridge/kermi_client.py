@@ -558,19 +558,21 @@ class KermiClient:
                         len(self._unconfirmed),
                         ", ".join(sorted(self._unconfirmed)),
                     )
-                # Keys a new mapping moved are read in the separate request too, even though the catalogue lists
-                # them: the device's answer to a listed GUID sent with the wrong DeviceId is unverified.
-                if self._probation:
-                    _LOGGER.info(
-                        "Kermi: %d datapoint(s) on probation (new mapping), read separately: %s",
-                        len(self._probation),
-                        ", ".join(sorted(self._probation)),
-                    )
-                self._unconfirmed |= self._probation
             else:
                 _LOGGER.info("Kermi: device catalogue unhealthy or empty — not classifying datapoints")
         except Exception as exc:
             _LOGGER.warning("Kermi: WKN GUID resolution failed (%s) — using hardcoded GUIDs", exc)
+
+        # Keys a new mapping moved are read in the separate request even though the catalogue lists them (the
+        # device's answer to a listed GUID sent with the wrong DeviceId is unverified). Applied whatever the catalogue
+        # health or a failure above, so a re-routed key can never sit in the confirmed batch.
+        if self._probation:
+            _LOGGER.info(
+                "Kermi: %d datapoint(s) on probation (new mapping), read separately: %s",
+                len(self._probation),
+                ", ".join(sorted(self._probation)),
+            )
+            self._unconfirmed |= self._probation
 
     def _device_for(self, dp_key: str) -> str:
         """Return the DeviceId that owns dp_key, falling back to the primary device."""
