@@ -1683,6 +1683,248 @@ class TestBisectUnconfirmed:
         assert set(client._bad_until) == {"flow_temp_mk2"}
 
 
+REJECTED_UNKNOWN_GUID = {
+    "ResponseData": None,
+    "StatusCode": 1,
+    "ExceptionData": {
+        "ErrorCode": "EX_LO_DATAPOINT_005",
+        "Data": {"ConfigId": "41258683-9b38-4065-80d2-34c9a7e6ec2c"},
+        "ExeptionType": 4,
+    },
+    "DisplayText": "Config nicht gefunden.",
+    "DetailedText": "EX_LO_DATAPOINT_005\r\nConfig nicht gefunden.\r\nConfigId: 41258683-9b38-4065-80d2-34c9a7e6ec2c\r\n",
+}
+
+
+class _NamingFake(_ReadFake):
+    """Like _ReadFake, but a rejection names the first invalid GUID of the payload in ``Data.ConfigId``.
+
+    ``name_limit``: only the first N rejections carry a ConfigId (None = all). ``named``: override the GUID named.
+    ``transform``: applied to the named GUID. ``overrides``: rejection index -> full response to return instead.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        name_limit: int | None = None,
+        named: str | None = None,
+        transform=lambda g: g,
+        overrides: dict[int, dict] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.name_limit = name_limit
+        self.named = named
+        self.transform = transform
+        self.overrides = overrides or {}
+        self.rejections = 0
+
+    async def __call__(self, endpoint: str, payload: dict) -> dict:
+        resp = await super().__call__(endpoint, payload)
+        if resp["StatusCode"] == 0:
+            return resp
+        idx = self.rejections
+        self.rejections += 1
+        if idx in self.overrides:
+            return self.overrides[idx]
+        if self.name_limit is not None and idx >= self.name_limit:
+            return resp
+        first_bad = next(g for g in self.sent[-1] if g in self.bad)
+        named = self.named if self.named is not None else first_bad
+        resp["ExceptionData"] = {"ErrorCode": "EX_LO_DATAPOINT_005", "Data": {"ConfigId": self.transform(named)}}
+        return resp
+
+
+class TestRejectedConfigId:
+    """The device names the first unknown GUID (ExceptionData.Data.ConfigId); drop it before bisecting."""
+
+    ORDERED = [k for k in _READ_DATAPOINTS if k in _DP]
+    FOURTEEN = ORDERED[8:22]
+
+    async def _setup(self, keys: list[str], bad_keys: list[str], **fake_kwargs: Any):
+        helper = TestUnconfirmedSplit()
+        client, _, clock = await helper._connected(*keys)
+        fake = _NamingFake(bad={client._dp[k] for k in bad_keys}, **fake_kwargs)
+        for i, k in enumerate(keys):
+            fake.values[_DP[k]] = 10.0 + i
+        client._post = fake
+        return client, fake, clock
+
+    # ── parsing ───────────────────────────────────────────────────────────
+
+    def test_read_error_parses_reporter_payload(self):
+        with pytest.raises(KermiReadError) as ei:
+            KermiClient._check_read_status(REJECTED_UNKNOWN_GUID)
+        assert ei.value.config_id == "41258683-9b38-4065-80d2-34c9a7e6ec2c"
+        assert ei.value.error_code == "EX_LO_DATAPOINT_005"
+
+    def test_config_id_ignored_for_other_error_code(self):
+        data = {**REJECTED_UNKNOWN_GUID, "ExceptionData": {**REJECTED_UNKNOWN_GUID["ExceptionData"]}}
+        data["ExceptionData"]["ErrorCode"] = "EX_OTHER"
+        with pytest.raises(KermiReadError) as ei:
+            KermiClient._check_read_status(data)
+        assert ei.value.config_id is None
+        assert ei.value.error_code == "EX_OTHER"
+
+    def test_config_id_ignored_when_non_string(self):
+        data = {**REJECTED_UNKNOWN_GUID, "ExceptionData": {"ErrorCode": "EX_LO_DATAPOINT_005", "Data": {"ConfigId": 5}}}
+        with pytest.raises(KermiReadError) as ei:
+            KermiClient._check_read_status(data)
+        assert ei.value.config_id is None
+
+    @pytest.mark.parametrize(
+        "exc_data", [None, {"ErrorCode": "EX_LO_DATAPOINT_005"}, {"ErrorCode": "EX_LO_DATAPOINT_005", "Data": None}]
+    )
+    def test_config_id_ignored_when_data_missing(self, exc_data):
+        with pytest.raises(KermiReadError) as ei:
+            KermiClient._check_read_status({**REJECTED_UNKNOWN_GUID, "ExceptionData": exc_data})
+        assert ei.value.config_id is None
+
+    # ── isolation ─────────────────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_config_id_uppercase_matches(self):
+        keys = self.FOURTEEN[:6]
+        client, fake, _ = await self._setup(keys, [keys[3]], transform=str.upper)
+
+        await client.read_sensors()
+
+        assert len(fake.sent) == 3  # confirmed, whole extra batch, the batch minus the named key
+        assert _DP[keys[3]] not in fake.sent[-1] and len(fake.sent[-1]) == 5
+        assert set(client._bad_until) == {keys[3]}
+
+    @pytest.mark.asyncio
+    async def test_two_invalid_of_six_uses_three_extra_requests(self, caplog):
+        keys = self.FOURTEEN[:6]
+        bad = [keys[1], keys[4]]
+        client, fake, _ = await self._setup(keys, bad)
+
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            raw = await client.read_sensors_raw()
+
+        assert len(fake.sent) - 1 == 3
+        got = {i["DatapointConfigId"] for i in raw["ResponseData"]}
+        assert {_DP[k] for k in keys if k not in bad} <= got
+        assert not {_DP[k] for k in bad} & got
+        assert set(client._bad_until) == set(bad)
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1 and all(k in warnings[0] for k in bad)
+
+    @pytest.mark.asyncio
+    async def test_config_id_not_in_batch_falls_back_to_bisect(self):
+        keys = self.FOURTEEN[:6]
+        plain_client, plain_fake, _ = await self._setup(keys, [keys[3]], name_limit=0)
+        await plain_client.read_sensors()
+
+        foreign = _DP["outside_temp"]  # a confirmed key, not in the extra batch
+        client, fake, _ = await self._setup(keys, [keys[3]], named=foreign)
+        await client.read_sensors()
+
+        assert fake.sent == plain_fake.sent
+        assert set(client._bad_until) == {keys[3]}
+        assert "outside_temp" not in client._bad_until
+
+    @pytest.mark.asyncio
+    async def test_config_id_shared_by_two_keys_falls_back_to_bisect(self):
+        keys = self.FOURTEEN[:6]
+        client, fake, _ = await self._setup(keys, [keys[0]])
+        client._dp[keys[4]] = client._dp[keys[0]]  # same GUID, so ConfigId matches two keys
+
+        await client.read_sensors()
+
+        # first re-send is the left bisection half, not the batch minus the matched key(s)
+        assert fake.sent[2] == [client._dp[k] for k in keys[:3]]
+        assert set(client._bad_until) == {keys[0], keys[4]}
+
+    @pytest.mark.asyncio
+    async def test_all_fourteen_invalid_respects_cap(self, caplog):
+        keys = self.FOURTEEN
+        client, fake, _ = await self._setup(keys, keys)
+
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            await client.read_sensors()
+
+        assert len(fake.sent) - 1 == 1 + _MAX_BISECT_REQUESTS
+        assert set(client._bad_until) == set(keys[:13])
+        assert keys[13] not in client._bad_until
+        assert any("limit reached" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+        n = len(fake.sent)
+        await client.read_sensors()  # next poll: only the unchecked key is sent, and it is named and marked
+        assert fake.sent[n + 1 :] == [[_DP[keys[13]]]]
+        assert set(client._bad_until) == set(keys)
+
+    @pytest.mark.asyncio
+    async def test_cap_warning_once_across_polls_without_config_id(self, caplog):
+        keys = self.FOURTEEN
+        client, fake, _ = await self._setup(keys, keys, name_limit=0)
+
+        def cap_records():
+            return [r for r in caplog.records if "limit reached" in r.getMessage()]
+
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            await client.read_sensors()
+            first = cap_records()
+            caplog.clear()
+            await client.read_sensors()
+            second = cap_records()
+
+        assert [r.levelno for r in first] == [logging.WARNING]
+        assert [r.levelno for r in second] == [logging.DEBUG]
+
+    @pytest.mark.asyncio
+    async def test_isolation_then_bisection_shares_budget(self):
+        keys = self.FOURTEEN
+        client, fake, _ = await self._setup(keys, keys, name_limit=3)
+
+        await client.read_sensors()
+
+        assert set(keys[:3]) <= set(client._bad_until)
+        assert len(fake.sent) - 1 <= 1 + _MAX_BISECT_REQUESTS
+
+    @pytest.mark.asyncio
+    async def test_other_error_code_on_resend_stops_without_marking(self):
+        keys = self.FOURTEEN[:6]
+        other = {"StatusCode": 1, "ExceptionData": {"ErrorCode": "EX_OTHER"}, "ResponseData": None}
+        client, fake, _ = await self._setup(keys, [keys[0], keys[3]], overrides={1: other})
+
+        sensors = await client.read_sensors()
+
+        assert set(client._bad_until) == {keys[0]}
+        assert len(fake.sent) == 3  # confirmed, whole extra batch, one re-send; no bisection
+        assert sensors.outside_temp == 1.0
+
+    @pytest.mark.asyncio
+    async def test_other_error_code_on_first_rejection_marks_nothing(self):
+        keys = self.FOURTEEN[:6]
+        other = {"StatusCode": 1, "ExceptionData": {"ErrorCode": "EX_OTHER"}, "ResponseData": None}
+        client, fake, _ = await self._setup(keys, [keys[0]], overrides={0: other})
+
+        await client.read_sensors()
+
+        assert client._bad_until == {}
+        assert len(fake.sent) == 2
+
+    @pytest.mark.asyncio
+    async def test_network_error_mid_isolation_keeps_found_bad(self):
+        keys = self.FOURTEEN[:6]
+        client, fake, _ = await self._setup(keys, [keys[0], keys[3]])
+        calls = {"n": 0}
+
+        async def flaky(endpoint, payload):
+            calls["n"] += 1
+            if calls["n"] == 3:  # 1 confirmed, 2 whole extra batch (rejected, names keys[0]), 3 re-send
+                raise KermiConnectionError("timeout")
+            return await fake(endpoint, payload)
+
+        client._post = flaky
+        sensors = await client.read_sensors()  # must not raise
+
+        assert sensors.outside_temp == 1.0
+        assert set(client._bad_until) == {keys[0]}
+        assert calls["n"] == 3
+
+
 class TestReadSensorsRubin:
     @pytest.mark.asyncio
     async def test_read_sensors_parses_rubin_fields(self):

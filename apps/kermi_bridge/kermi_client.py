@@ -319,7 +319,15 @@ class KermiConnectionError(KermiError):
 
 class KermiReadError(KermiConnectionError):
     """A ReadValues call returned StatusCode != 0 (subclass of KermiConnectionError by design: a failed
-    main read counts as a connection failure in the poll; the control read catches it locally)."""
+    main read counts as a connection failure in the poll; the control read catches it locally).
+
+    ``error_code`` is ``ExceptionData.ErrorCode``; ``config_id`` (lowercased) is the GUID the device named as unknown,
+    set only for ``EX_LO_DATAPOINT_005``."""
+
+    def __init__(self, message: str, config_id: str | None = None, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.config_id = config_id.lower() if config_id else None
+        self.error_code = error_code
 
 
 class KermiWriteError(KermiError):
@@ -587,7 +595,7 @@ class KermiClient:
             if not self._session_known_good():
                 _LOGGER.debug("Kermi: unconfirmed read rejected without a recent confirmed success: %s", exc)
                 return []
-            return await self._bisect_extra(keys)
+            return await self._isolate_extra(keys, exc)
         except KermiConnectionError as exc:
             if not confirmed_ok:
                 raise
@@ -622,7 +630,60 @@ class KermiClient:
             ", ".join(newly_bad or sorted(keys)),
         )
 
-    async def _bisect_extra(self, keys: list[str]) -> list[dict]:
+    async def _isolate_extra(self, keys: list[str], exc: KermiReadError) -> list[dict]:
+        """Drop the GUID the device names in each rejection and re-send the rest; bisect when it names none.
+
+        A ``ConfigId`` acts only if it matches exactly one key of the batch just sent; otherwise the remaining keys
+        are bisected with what is left of the shared request budget. A rejection with another ``ErrorCode`` stops
+        the search without marking anything further; so does a network error.
+        """
+        items: list[dict] = []
+        bad: list[str] = []
+        remaining = list(keys)
+        budget = _MAX_BISECT_REQUESTS
+        while True:
+            if exc.error_code is not None and exc.error_code != "EX_LO_DATAPOINT_005":
+                _LOGGER.debug("Kermi: unconfirmed read rejected for another reason, not isolating: %s", exc)
+                break
+            matches = [k for k in remaining if exc.config_id and self._dp[k].lower() == exc.config_id]
+            if len(matches) != 1:
+                items += await self._bisect_extra(remaining, budget=budget)
+                break
+            bad.append(matches[0])
+            remaining.remove(matches[0])
+            if not remaining:
+                break
+            if budget <= 0:
+                self._warn_capped(len(remaining))
+                break
+            budget -= 1
+            try:
+                data = await self._post("Datapoint/ReadValues", self._read_payload(remaining))
+                self._check_read_status(data)
+            except KermiReadError as new_exc:
+                exc = new_exc
+                continue
+            except KermiConnectionError as net_exc:
+                _LOGGER.warning("Kermi: isolating unconfirmed datapoints stopped: %s", net_exc)
+                break
+            items.extend(data.get("ResponseData") or [])
+            for key in remaining:
+                self._bad_until.pop(key, None)
+            break
+        if bad:
+            self._mark_bad(bad)
+        return items
+
+    def _warn_capped(self, n: int) -> None:
+        # Not proven bad, so no backoff: found-bad keys drop out of the next poll's batch and the search resumes.
+        _LOGGER.log(
+            logging.DEBUG if self._cap_warned else logging.WARNING,
+            "Kermi: bisection limit reached, %d unconfirmed datapoint(s) unverified this poll (retried next poll)",
+            n,
+        )
+        self._cap_warned = True
+
+    async def _bisect_extra(self, keys: list[str], *, budget: int = _MAX_BISECT_REQUESTS) -> list[dict]:
         """Find which rejected ``keys`` the device really does not know by halving the batch.
 
         Returns the items of every valid key; individually rejected keys go into ``_bad_until``. Keys left unchecked
@@ -632,7 +693,6 @@ class KermiClient:
         items: list[dict] = []
         bad: list[str] = []
         capped: list[str] = []
-        budget = _MAX_BISECT_REQUESTS
         aborted = False
 
         async def probe(group: list[str]) -> None:
@@ -672,21 +732,24 @@ class KermiClient:
         if bad:
             self._mark_bad(bad)
         if capped:
-            # Not proven bad, so no backoff: found-bad keys drop out of the next poll's batch and the search resumes.
-            _LOGGER.log(
-                logging.DEBUG if self._cap_warned else logging.WARNING,
-                "Kermi: bisection limit reached, %d unconfirmed datapoint(s) unverified this poll (retried next poll)",
-                len(capped),
-            )
-            self._cap_warned = True
+            self._warn_capped(len(capped))
         return items
 
     @staticmethod
     def _check_read_status(data: dict) -> None:
         # A missing StatusCode is tolerated on reads (older fixtures/firmware); the write paths stay strict.
         if data.get("StatusCode", 0) != 0:
+            exc_data = data.get("ExceptionData")
+            exc_data = exc_data if isinstance(exc_data, dict) else {}
+            error_code = exc_data.get("ErrorCode") if isinstance(exc_data.get("ErrorCode"), str) else None
+            detail = exc_data.get("Data")
+            config_id = detail.get("ConfigId") if isinstance(detail, dict) else None
+            if error_code != "EX_LO_DATAPOINT_005" or not isinstance(config_id, str):
+                config_id = None
             raise KermiReadError(
-                f"ReadValues failed: {data.get('DisplayText')} ({(data.get('ExceptionData') or {}).get('ErrorCode')})"
+                f"ReadValues failed: {data.get('DisplayText')} ({exc_data.get('ErrorCode')})",
+                config_id=config_id,
+                error_code=error_code,
             )
 
     async def read_values(self, dp_keys: list[str]) -> dict[str, Any]:
