@@ -729,8 +729,11 @@ class KermiClient:
                     "Kermi: datapoint listed in the device catalogue but rejected, reading it separately: %s", key
                 )
         extra = [k for k in present if k in self._unconfirmed and self._bad_until.get(k, 0.0) <= now]
-        if extra:
-            items += await self._read_extra(extra, confirmed_ok=confirmed_ok)
+        # Probation keys get their own request, so the known-bad unconfirmed keys (and their isolation budget) can
+        # never blank a probation key that the device accepts.
+        for batch in ([k for k in extra if k in self._probation], [k for k in extra if k not in self._probation]):
+            if batch:
+                items += await self._read_extra(batch, confirmed_ok=confirmed_ok)
         return main, items
 
     async def _read_extra(self, keys: list[str], *, confirmed_ok: bool) -> list[dict]:

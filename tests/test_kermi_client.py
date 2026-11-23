@@ -19,6 +19,7 @@ from kermi_bridge.kermi_client import (
     _TYPE_BOOL,
     _TYPE_FLOAT,
     _TYPE_INT,
+    _UNCONFIRMED_BACKOFF_S,
     EnergyMode,
     KermiAuthError,
     KermiClient,
@@ -2721,6 +2722,50 @@ class TestRubinProMappings:
                 if key not in lost:
                     assert getattr(sensors, key) is not None, key
             clock[0] += 60.0
+
+    @pytest.mark.asyncio
+    async def test_unknown_unconfirmed_keys_never_blank_probation_keys(self):
+        # Realistic: the catalogue does not list the plain unconfirmed keys, so the device rejects all of them and
+        # names only the first per rejection — more than the isolation budget can drop.
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+        bad_keys = [k for k in _READ_DATAPOINTS if k in client._unconfirmed - client._probation and k in client._dp]
+        assert len(bad_keys) > _MAX_BISECT_REQUESTS
+        clock = [1000.0]
+        client._post = _NamingFake(bad={client._dp[k] for k in bad_keys})
+        client._clock = lambda: clock[0]
+        probation_reads = [k for k in _READ_DATAPOINTS if k in client._probation]
+        assert probation_reads
+
+        for label, advance in [("poll 1", 0.0), ("poll 2", 60.0), ("re-probe", _UNCONFIRMED_BACKOFF_S + 1.0)]:
+            clock[0] += advance
+            sensors = await client.read_sensors()
+            missing = [k for k in probation_reads if getattr(sensors, k) is None]
+            assert missing == [], f"{label}: {missing}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rejected", ["probation", "plain"])
+    async def test_probation_and_plain_unconfirmed_batches_fail_independently(self, rejected):
+        # A rejection that names nothing and carries another error code stops that batch only.
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+        probation = [k for k in _READ_DATAPOINTS if k in client._probation]
+        plain = [k for k in _READ_DATAPOINTS if k in client._unconfirmed - client._probation and k in client._dp]
+        lost, kept = (probation, plain) if rejected == "probation" else (plain, probation)
+        inner = _ReadFake(bad={client._dp[lost[0]]})
+
+        async def fake(endpoint: str, payload: dict) -> dict:
+            resp = await inner(endpoint, payload)
+            if resp["StatusCode"] != 0:
+                resp["ExceptionData"] = {"ErrorCode": "EX_LO_SOMETHING_ELSE"}
+            return resp
+
+        client._post = fake
+        client._clock = lambda: 1000.0
+        sensors = await client.read_sensors()
+
+        assert [k for k in kept if getattr(sensors, k) is None] == []
+        assert all(getattr(sensors, k) is None for k in lost)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
