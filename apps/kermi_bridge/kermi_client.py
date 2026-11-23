@@ -158,6 +158,13 @@ _PROBATION_WKNS = frozenset(
     }
 )
 
+# Datapoints with no WellKnownName on some firmware (x-change dynamic pro): known GUIDs, lowercase, used only when the
+# hardcoded GUID is not in the healthy catalogue. Never for keys in _WRITABLE_DP_KEYS (read-only fallback).
+_DP_ALT_GUIDS: dict[str, list[str]] = {
+    "global_alarm": ["87d40d2b-e363-42bf-b25c-7deeeb2082c2"],  # "Globaler Alarm", DT97
+    "temp_spread": ["ea96c7b8-0040-44f0-a332-a9815e7d4061"],  # "Aktuelle Temperaturspreizung Pufferladekreis", DT97
+}
+
 # Keys with a set_* method (their write DeviceId comes from _device_for). The heating-module rule never touches them.
 _WRITABLE_DP_KEYS = frozenset(
     {
@@ -481,7 +488,7 @@ class KermiClient:
             dtypes = sorted({d.get("DeviceType", 0) for d in devices} - {0})
             wkn_to_guid: dict[str, str] = {}
             wkn_to_dtype: dict[str, int] = {}
-            known_guids: set[str] = set()  # every catalogue GUID, WKN or not
+            known_guids: dict[str, int] = {}  # every catalogue GUID (WKN or not) -> DeviceType; last wins
             catalogue_healthy = True  # False if any DeviceType's catalogue is missing, errored or empty
 
             for dtype in dtypes:
@@ -503,7 +510,7 @@ class KermiClient:
                     if not isinstance(guid, str):
                         guid = None
                     if guid:
-                        known_guids.add(guid.lower())
+                        known_guids[guid.lower()] = dtype
                     if wkn and guid:
                         wkn_to_guid[wkn] = guid.lower()
                         wkn_to_dtype[wkn] = dtype
@@ -541,6 +548,7 @@ class KermiClient:
             ambiguous_heating = len(dt95_devices) >= 2 and heating_device_id is None
 
             resolved = 0
+            wkn_resolved: set[str] = set()
             for dp_key, wkns in _DP_TO_WKN.items():
                 for wkn in wkns:
                     if wkn in wkn_to_guid:
@@ -576,12 +584,35 @@ class KermiClient:
                         ):
                             self._probation.add(dp_key)
                         resolved += 1
+                        wkn_resolved.add(dp_key)
                         break
 
+            # Datapoints without a WKN on this firmware: use a known GUID if the healthy catalogue lists it and no
+            # other key already holds it (parsing indexes by GUID alone, a collision would feed two sensors).
+            fallback = 0
+            if catalogue_healthy and known_guids:
+                for dp_key, alts in _DP_ALT_GUIDS.items():
+                    if dp_key in wkn_resolved or dp_key in _WRITABLE_DP_KEYS:
+                        continue
+                    if dp_key in self._dp and self._dp[dp_key].lower() in known_guids:
+                        continue
+                    alt = next((g for g in alts if g in known_guids), None)
+                    if alt is None:
+                        continue
+                    if any(k != dp_key and v.lower() == alt for k, v in self._dp.items()):
+                        _LOGGER.debug("Kermi: GUID fallback %s skipped, %s held by another key", dp_key, alt)
+                        continue
+                    _LOGGER.debug("Kermi: GUID fallback %s: %s -> %s", dp_key, self._dp.get(dp_key, "(new)"), alt)
+                    self._dp[dp_key] = alt
+                    self._dp_dtype[dp_key] = known_guids[alt]
+                    self._probation.add(dp_key)
+                    fallback += 1
+
             _LOGGER.info(
-                "Kermi: WKN resolution complete — %d/%d datapoints resolved from live catalogue",
+                "Kermi: WKN resolution complete — %d/%d datapoints resolved from live catalogue, %d by GUID fallback",
                 resolved,
                 len(_DP_TO_WKN),
+                fallback,
             )
 
             # A device rejects a whole ReadValues batch if it does not know one GUID (issue #5). GUIDs a healthy

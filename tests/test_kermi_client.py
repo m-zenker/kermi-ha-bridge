@@ -2744,8 +2744,8 @@ class TestRubinProMappings:
         assert client._device_for("heating_setpoint") == first
         assert client._dp["flow_temp_mk1"] == _DP["flow_temp_mk1"]  # HeatingCircuit_* not mapped
         assert client._device_for("flow_temp_mk1") == DEVICE_ID_PRO  # hardcoded GUID: primary device, as before
-        # Only the new-GUID WEZ status aliases (not HeatingCircuit_*) are mapped; they stay on probation.
-        assert client._probation == {"wez1_status", "wez2_status"}
+        # The new-GUID WEZ status aliases (not HeatingCircuit_*) and the GUID fallbacks are mapped; all on probation.
+        assert client._probation == {"wez1_status", "wez2_status", "global_alarm", "temp_spread"}
         heating_count = sum(1 for d in dt95s if '"PowermoduleFunctionType":1' in str(d.get("CustomProperties")))
         msgs = [r.getMessage() for r in caplog.records if AMBIGUOUS_INFO in r.getMessage()]
         assert msgs == [
@@ -2862,3 +2862,73 @@ class TestRubinProMappings:
         assert client._probation == set()
         assert client._unconfirmed == set()
         assert client._device_for("buffer_temp") == DEVICE_ID_PRO
+
+
+ALT_GLOBAL_ALARM = "87d40d2b-e363-42bf-b25c-7deeeb2082c2"
+ALT_TEMP_SPREAD = "ea96c7b8-0040-44f0-a332-a9815e7d4061"
+
+
+class TestAltGuidFallback:
+    """Datapoints without a WKN fall back to a known GUID the catalogue lists (reporter's DT97)."""
+
+    @staticmethod
+    def _client(dt97: dict = CONFIGS_RUBIN_PRO_DT97) -> KermiClient:
+        return TestRubinProMappings._client(DEVICES_RUBIN_PRO, dt97=dt97)
+
+    @pytest.mark.asyncio
+    async def test_alt_guid_applied_when_hardcoded_missing(self):
+        assert "temp_spread" not in _DP
+        client = self._client()
+        await client.connect()
+
+        assert client._dp["global_alarm"] == ALT_GLOBAL_ALARM
+        assert client._dp["temp_spread"] == ALT_TEMP_SPREAD
+        for key in ("global_alarm", "temp_spread"):
+            assert client._dp_dtype[key] == 97
+            assert client._device_for(key) == DEVICE_ID_PRO
+            assert key in client._probation
+            assert key in client._unconfirmed
+
+    @pytest.mark.asyncio
+    async def test_alt_guid_not_applied_when_hardcoded_listed(self):
+        listed = _cfg([(None, _DP["global_alarm"]), (None, ALT_GLOBAL_ALARM)])
+        client = self._client(dt97=listed)
+        await client.connect()
+
+        assert client._dp["global_alarm"] == _DP["global_alarm"]
+        assert "global_alarm" not in client._probation
+
+    @pytest.mark.asyncio
+    async def test_alt_guid_not_applied_on_collision(self, monkeypatch):
+        monkeypatch.setitem(_DP, "scop", ALT_GLOBAL_ALARM)  # another key already holds the alt GUID
+        client = self._client()
+        await client.connect()
+
+        assert client._dp["global_alarm"] == _DP["global_alarm"]
+        assert "global_alarm" not in client._probation
+        assert client._dp["temp_spread"] == ALT_TEMP_SPREAD  # the other key is unaffected
+
+    @pytest.mark.asyncio
+    async def test_alt_guid_ignored_when_catalogue_unhealthy(self):
+        client = self._client(dt97=CONFIGS_EMPTY)
+        await client.connect()
+
+        assert client._dp["global_alarm"] == _DP["global_alarm"]
+        assert "temp_spread" not in client._dp
+        assert not client._probation & {"global_alarm", "temp_spread"}
+
+    @pytest.mark.asyncio
+    async def test_fallback_values_reach_sensors(self, caplog):
+        caplog.set_level(logging.INFO)
+        client = self._client()
+        await client.connect()
+        fake = _ReadFake(values={ALT_TEMP_SPREAD: 4.5, ALT_GLOBAL_ALARM: False})
+        client._post = fake
+
+        sensors = await client.read_sensors()
+
+        assert sensors.temp_spread == 4.5
+        assert sensors.global_alarm is False
+        assert ALT_TEMP_SPREAD in fake.sent[1]  # probation: read in the separate batch
+        assert ALT_TEMP_SPREAD not in fake.sent[0]
+        assert [r for r in caplog.records if "2 by GUID fallback" in r.getMessage()]
