@@ -218,7 +218,7 @@ _CONTROL_DATAPOINTS = [
 
 
 # Datapoints the device catalogue does not confirm are read in a separate ReadValues request (issue #5). Invalid ones
-# back off per key; the backoff only starts when a confirmed batch succeeded recently, so a session problem that
+# back off per key; the backoff only starts when a ReadValues succeeded recently, so a session problem that
 # surfaces as StatusCode != 0 cannot be mistaken for an unknown GUID.
 _UNCONFIRMED_BACKOFF_S = 3600.0
 _SESSION_OK_WINDOW_S = 600.0
@@ -366,9 +366,9 @@ class KermiClient:
         self._dp_device: dict[str, str] = {}  # dp_key → specific DeviceId (overrides dtype routing)
         self._unconfirmed: set[str] = set()  # read/control dp_keys whose GUID a healthy catalogue does not list
         self._bad_until: dict[str, float] = {}  # unconfirmed dp_key → clock deadline while the device rejects it
-        self._main_ok_at: float | None = None  # clock time of the last successful confirmed ReadValues
+        self._main_ok_at: float | None = None  # clock time of the last successful ReadValues (any request)
         self._clock: Callable[[], float] = time.monotonic
-        self._extra_failing = False  # a network/HTTP error streak in the extra request is being logged once
+        self._extra_failing = False  # a failure streak of the extra request (network/HTTP/other rejection) logged once
         self._cap_warned = False  # the bisection-limit warning was already logged on this connection
         self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
         self._login_epoch = 0  # bumped after every successful re-login
@@ -573,35 +573,50 @@ class KermiClient:
         merged ``ResponseData`` items. The second request only runs for keys that are not backing off.
 
         If the device rejects the confirmed batch naming exactly one of its GUIDs (``EX_LO_DATAPOINT_005``), that
-        key is demoted to unconfirmed until the next ``connect()`` and the batch is re-sent without it; each
-        demotion shrinks the batch, so this ends. Any other rejection propagates unchanged.
+        key is demoted to unconfirmed until the next ``connect()`` and the batch is re-sent without it. At most
+        ``min(_MAX_BISECT_REQUESTS, max(1, len(batch) // 2))`` keys are demoted per call: a rejection beyond that
+        looks like a device/session problem rather than bad GUIDs, so this call's demotions are reverted and the
+        rejection propagates. Any other rejection propagates unchanged (demotions made so far stay).
         """
         now = self._clock()
         present = [k for k in keys if self._dp.get(k) is not None]
         confirmed = [k for k in present if k not in self._unconfirmed]
+        limit = min(_MAX_BISECT_REQUESTS, max(1, len(confirmed) // 2))
+        demoted: list[str] = []
         main: dict = {"StatusCode": 0, "ResponseData": []}
         items: list[dict] = []
         confirmed_ok = False
-        while confirmed:
-            try:
-                data = await self._post("Datapoint/ReadValues", self._read_payload(confirmed))
-                self._check_read_status(data)
-            except KermiReadError as exc:
-                matches = [k for k in confirmed if exc.config_id and self._dp[k].lower() == exc.config_id]
-                if exc.error_code != _ERR_UNKNOWN_DATAPOINT or len(matches) != 1:
-                    raise
-                self._unconfirmed.add(matches[0])
-                confirmed.remove(matches[0])
+        try:
+            while confirmed:
+                try:
+                    data = await self._send_read(confirmed)
+                except KermiReadError as exc:
+                    matches = [k for k in confirmed if exc.config_id and self._dp[k].lower() == exc.config_id]
+                    if exc.error_code != _ERR_UNKNOWN_DATAPOINT or len(matches) != 1:
+                        raise
+                    if len(demoted) >= limit:
+                        self._unconfirmed.difference_update(demoted)
+                        _LOGGER.warning(
+                            "Kermi: device rejected too many catalogue-listed datapoints in one read (%d)"
+                            " — treating as a read failure",
+                            len(demoted) + 1,
+                        )
+                        demoted = []
+                        raise
+                    self._unconfirmed.add(matches[0])
+                    demoted.append(matches[0])
+                    confirmed.remove(matches[0])
+                    continue
+                main = data
+                items = list(data.get("ResponseData") or [])
+                confirmed_ok = True
+                break
+        finally:
+            # Logged once the demotions are final, so a reverted read does not leave misleading per-key warnings.
+            for key in demoted:
                 _LOGGER.warning(
-                    "Kermi: datapoint listed in the device catalogue but rejected, reading it separately: %s",
-                    matches[0],
+                    "Kermi: datapoint listed in the device catalogue but rejected, reading it separately: %s", key
                 )
-                continue
-            main = data
-            items = list(data.get("ResponseData") or [])
-            self._main_ok_at = self._clock()
-            confirmed_ok = True
-            break
         extra = [k for k in present if k in self._unconfirmed and self._bad_until.get(k, 0.0) <= now]
         if extra:
             items += await self._read_extra(extra, confirmed_ok=confirmed_ok)
@@ -610,9 +625,11 @@ class KermiClient:
     async def _read_extra(self, keys: list[str], *, confirmed_ok: bool) -> list[dict]:
         """Read unconfirmed keys; a rejection costs only these keys (never raises KermiReadError)."""
         try:
-            data = await self._post("Datapoint/ReadValues", self._read_payload(keys))
-            self._check_read_status(data)
+            data = await self._send_read(keys)
         except KermiReadError as exc:
+            if exc.error_code is not None and exc.error_code != _ERR_UNKNOWN_DATAPOINT:
+                self._log_extra_failure("Kermi: read of unconfirmed datapoints rejected, not an unknown GUID: %s", exc)
+                return []
             if not self._session_known_good():
                 _LOGGER.debug("Kermi: unconfirmed read rejected without a recent confirmed success: %s", exc)
                 return []
@@ -620,12 +637,7 @@ class KermiClient:
         except KermiConnectionError as exc:
             if not confirmed_ok:
                 raise
-            _LOGGER.log(
-                logging.DEBUG if self._extra_failing else logging.WARNING,
-                "Kermi: read of unconfirmed datapoints failed: %s",
-                exc,
-            )
-            self._extra_failing = True
+            self._log_extra_failure("Kermi: read of unconfirmed datapoints failed: %s", exc)
             return []
         if self._extra_failing:
             _LOGGER.info("Kermi: reads of unconfirmed datapoints recovered")
@@ -634,8 +646,20 @@ class KermiClient:
             self._bad_until.pop(key, None)
         return list(data.get("ResponseData") or [])
 
+    def _log_extra_failure(self, msg: str, exc: Exception) -> None:
+        """WARNING on the first failure of an extra-request streak, DEBUG while it lasts (INFO on recovery)."""
+        _LOGGER.log(logging.DEBUG if self._extra_failing else logging.WARNING, msg, exc)
+        self._extra_failing = True
+
+    async def _send_read(self, keys: list[str]) -> dict:
+        """One ReadValues for ``keys``; raises KermiReadError on StatusCode != 0, else records session health."""
+        data = await self._post("Datapoint/ReadValues", self._read_payload(keys))
+        self._check_read_status(data)
+        self._main_ok_at = self._clock()
+        return data
+
     def _session_known_good(self) -> bool:
-        """True if a confirmed read succeeded recently, so a rejection is about the GUIDs and not the session."""
+        """True if any ReadValues succeeded recently, so a rejection is about the GUIDs and not the session."""
         return self._main_ok_at is not None and self._clock() - self._main_ok_at <= _SESSION_OK_WINDOW_S
 
     def _mark_bad(self, keys: list[str]) -> None:
@@ -679,8 +703,7 @@ class KermiClient:
                 break
             budget -= 1
             try:
-                data = await self._post("Datapoint/ReadValues", self._read_payload(remaining))
-                self._check_read_status(data)
+                data = await self._send_read(remaining)
             except KermiReadError as new_exc:
                 exc = new_exc
                 continue
@@ -736,8 +759,7 @@ class KermiClient:
                     continue
                 budget -= 1
                 try:
-                    data = await self._post("Datapoint/ReadValues", self._read_payload(half))
-                    self._check_read_status(data)
+                    data = await self._send_read(half)
                 except KermiReadError as exc:
                     if exc.error_code is not None and exc.error_code != _ERR_UNKNOWN_DATAPOINT:
                         _LOGGER.debug("Kermi: bisection stopped, rejection is not an unknown-datapoint error: %s", exc)
@@ -781,8 +803,10 @@ class KermiClient:
     async def read_values(self, dp_keys: list[str]) -> dict[str, Any]:
         """Read specific datapoints; returns ``{dp_key: raw Value}`` for the items the device returned.
 
-        Unknown dp keys are skipped; items the device did not return are absent from the result.
-        Raises :class:`KermiReadError` when the device answers StatusCode != 0.
+        Unknown dp keys are skipped; items the device did not return are absent from the result, and so is a key
+        that is demoted (read separately) and rejected or backing off. Raises :class:`KermiReadError` only when the
+        device rejects the confirmed batch in a way demotion cannot resolve: no single matching ``ConfigId``,
+        another ``ErrorCode``, or more rejected datapoints than the per-read demotion limit allows.
         """
         await self._ensure_connected()
         keys = [k for k in dp_keys if self._dp.get(k) is not None]

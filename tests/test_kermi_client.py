@@ -15,6 +15,7 @@ from kermi_bridge.kermi_client import (
     _DP_TO_WKN,
     _MAX_BISECT_REQUESTS,
     _READ_DATAPOINTS,
+    _SESSION_OK_WINDOW_S,
     _TYPE_BOOL,
     _TYPE_FLOAT,
     _TYPE_INT,
@@ -2120,6 +2121,164 @@ class TestRejectedConfigId:
         await client.set_dhw_setpoint(55.0)
 
         assert fake.items[-1][0]["DatapointConfigId"] == client._dp["dhw_setpoint"]
+
+
+class TestDemotionLimit:
+    """A transient "device rejects everything" answer must not demote the whole main batch (final review)."""
+
+    TOO_MANY = "Kermi: device rejected too many catalogue-listed datapoints in one read"
+
+    async def _setup(self, bad_keys: list[str], **fake_kwargs: Any):
+        return await TestRejectedConfigId()._setup_listed(bad_keys, **fake_kwargs)
+
+    @staticmethod
+    def _present(client: KermiClient, keys: list[str]) -> list[str]:
+        return [k for k in keys if client._dp.get(k) is not None]
+
+    # ── demotion limit per read ───────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_transient_reject_everything_poll_fails_without_demoting(self, caplog):
+        client, fake, clock = await self._setup([])
+        await client.read_sensors()  # healthy poll
+        await client.read_control()
+        unconfirmed, bad_until = set(client._unconfirmed), dict(client._bad_until)
+
+        sensor_keys = self._present(client, _READ_DATAPOINTS)
+        limit = min(_MAX_BISECT_REQUESTS, len(sensor_keys) // 2)
+        fake.bad = set(client._dp.values())  # the device rejects every GUID, naming the first one each time
+        n = len(fake.sent)
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            with pytest.raises(KermiReadError):
+                await client.read_sensors()
+            sensor_requests = len(fake.sent) - n
+            n = len(fake.sent)
+            with pytest.raises(KermiReadError):
+                await client.read_control()
+
+        assert sensor_requests <= 1 + limit + 1
+        assert len(fake.sent) - n == 3  # control batch of 5: two demotions allowed, the third rejection raises
+        assert client._unconfirmed == unconfirmed
+        assert client._bad_until == bad_until
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 2 and all(w.startswith(self.TOO_MANY) for w in warnings)
+
+        fake.bad = set()
+        clock[0] += 60.0
+        n = len(fake.sent)
+        sensors = await client.read_sensors()
+        assert fake.sent[n:] == [[client._dp[k] for k in sensor_keys]]  # one confirmed request, nothing demoted
+        assert sensors.outside_temp == 1.0 and sensors.fan_power == 1.0
+
+    @pytest.mark.asyncio
+    async def test_control_batch_allows_two_demotions(self):
+        client, fake, _ = await self._setup(["dhw_setpoint", "quiet_mode"])
+        keys = self._present(client, _CONTROL_DATAPOINTS)
+        assert len(keys) == 5
+
+        result = await client.read_control()
+
+        assert client._unconfirmed == {"dhw_setpoint", "quiet_mode"}
+        assert set(result) == set(keys) - {"dhw_setpoint", "quiet_mode"}
+        assert len(fake.sent) == 5  # 3 confirmed (2 rejected); extra batch rejected, re-send of the other rejected
+
+    @pytest.mark.asyncio
+    async def test_control_batch_third_demotion_reverts_and_raises(self, caplog):
+        client, fake, _ = await self._setup([])
+        keys = self._present(client, _CONTROL_DATAPOINTS)
+        fake.bad = {client._dp[k] for k in keys[:3]}
+
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            with pytest.raises(KermiReadError) as ei:
+                await client.read_control()
+
+        assert ei.value.config_id == client._dp[keys[2]].lower()
+        assert client._unconfirmed == set()
+        assert client._bad_until == {}
+        assert len(fake.sent) == 3  # no extra request after the limit is exceeded
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings == [f"{self.TOO_MANY} (3) — treating as a read failure"]
+
+    @pytest.mark.asyncio
+    async def test_limit_reverts_only_this_calls_demotions(self):
+        client, fake, _ = await self._setup(["quiet_mode"])
+        assert await client.read_values(["quiet_mode"]) == {}  # single key: limit 1, demotion still works
+        assert client._unconfirmed == {"quiet_mode"}
+
+        others = [k for k in self._present(client, _CONTROL_DATAPOINTS) if k != "quiet_mode"]
+        fake.bad |= {client._dp[k] for k in others[:3]}
+        n = len(fake.sent)
+        with pytest.raises(KermiReadError):
+            await client.read_values(others)  # 4 keys: limit 2
+
+        assert len(fake.sent) - n == 3
+        assert client._unconfirmed == {"quiet_mode"}
+
+    # ── session health refreshed by any successful ReadValues ─────────────
+
+    @pytest.mark.asyncio
+    async def test_extra_only_success_refreshes_session_health(self):
+        client, fake, clock = await TestUnconfirmedSplit()._connected("quiet_mode")
+        client._main_ok_at = None
+        clock[0] = 5000.0
+
+        assert "quiet_mode" in await client.read_values(["quiet_mode"])
+        assert client._main_ok_at == 5000.0
+
+    @pytest.mark.asyncio
+    async def test_all_demoted_batch_keeps_isolating_after_session_window(self):
+        client, fake, clock = await self._setup([])
+        await client.read_sensors()
+        sensor_keys = self._present(client, _READ_DATAPOINTS)
+        client._unconfirmed = set(sensor_keys)  # every sensor key already demoted earlier
+
+        polls = int(_SESSION_OK_WINDOW_S // 60) + 2
+        for _ in range(polls):  # extra-only polls, every minute, for longer than the session window
+            clock[0] += 60.0
+            assert (await client.read_sensors()).outside_temp == 1.0
+
+        fake.bad = {client._dp["fan_power"]}
+        clock[0] += 60.0
+        sensors = await client.read_sensors()
+
+        assert sensors.outside_temp == 1.0 and sensors.fan_power is None
+        assert set(client._bad_until) == {"fan_power"}
+
+    # ── non-unknown-GUID rejection of the extra request ───────────────────
+
+    @pytest.mark.asyncio
+    async def test_other_rejection_of_extra_request_warns_once_per_streak(self, caplog):
+        key = TestUnconfirmedSplit.MISSING_KEY
+        client, fake, _ = await TestUnconfirmedSplit()._connected(key)
+        other = {"StatusCode": 1, "ExceptionData": {"ErrorCode": "EX_OTHER"}, "ResponseData": None}
+        failing = {"on": True}
+
+        async def post(endpoint, payload):
+            resp = await fake(endpoint, payload)
+            if failing["on"] and _DP[key] in fake.sent[-1]:
+                return other
+            return resp
+
+        client._post = post
+
+        def other_records():
+            return [r.levelno for r in caplog.records if "EX_OTHER" in r.getMessage()]
+
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            for _ in range(3):
+                assert (await client.read_sensors()).outside_temp == 1.0
+            assert other_records() == [logging.WARNING, logging.DEBUG, logging.DEBUG]
+            assert client._bad_until == {}
+
+            failing["on"] = False
+            caplog.clear()
+            await client.read_sensors()
+            assert [r.levelno for r in caplog.records if "recovered" in r.getMessage()] == [logging.INFO]
+
+            failing["on"] = True
+            caplog.clear()
+            await client.read_sensors()
+            assert other_records() == [logging.WARNING]  # a new streak warns again
 
 
 class TestReadSensorsRubin:
