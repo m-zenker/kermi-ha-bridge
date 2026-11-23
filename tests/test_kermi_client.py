@@ -2744,7 +2744,8 @@ class TestRubinProMappings:
         assert client._device_for("heating_setpoint") == first
         assert client._dp["flow_temp_mk1"] == _DP["flow_temp_mk1"]  # HeatingCircuit_* not mapped
         assert client._device_for("flow_temp_mk1") == DEVICE_ID_PRO  # hardcoded GUID: primary device, as before
-        assert client._probation == set()
+        # Only the new-GUID WEZ status aliases (not HeatingCircuit_*) are mapped; they stay on probation.
+        assert client._probation == {"wez1_status", "wez2_status"}
         heating_count = sum(1 for d in dt95s if '"PowermoduleFunctionType":1' in str(d.get("CustomProperties")))
         msgs = [r.getMessage() for r in caplog.records if AMBIGUOUS_INFO in r.getMessage()]
         assert msgs == [
@@ -2774,6 +2775,71 @@ class TestRubinProMappings:
         assert routing == {**GOLDEN_RUBIN_SPLIT, **REROUTED_RUBIN_SPLIT}
         assert client._probation == set()
         assert not [r for r in caplog.records if AMBIGUOUS_INFO in r.getMessage()]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("key", "guid", "device", "probation"),
+        [
+            ("outside_temp", "777c1a8e-ec1c-4a15-9bcc-4ec5b8e0e4f4", DEVICE_ID_PRO, False),
+            ("flow_temp_mk1", "9794d5c9-413c-45ec-a04c-f465d5ff63a0", DEVICE_ID_PRO_HEATING, True),
+            ("setpoint_mk1", "3cffd21e-a1af-4d46-ac24-1c10f97c1b94", DEVICE_ID_PRO_HEATING, True),
+            ("wez1_status", "664d6732-6c83-4717-acc4-af1e1aa7964b", DEVICE_ID_PRO_DHW, True),
+            ("wez2_status", "ec8f599b-0141-49f2-83b6-31e4583c690c", DEVICE_ID_PRO_HEATING, True),
+        ],
+    )
+    async def test_rubin_pro_aliases_resolve(self, key, guid, device, probation):
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+
+        assert client._dp[key] == guid
+        assert client._device_for(key) == device
+        assert (key in client._probation) is probation
+        assert (key in client._unconfirmed) is probation
+
+    @pytest.mark.asyncio
+    async def test_outside_temp_routes_to_dt97(self):
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+
+        assert client._dp_dtype["outside_temp"] == 97  # GUID is in both catalogues; DT97 is processed last
+        assert client._device_for("outside_temp") == client._dtype_device[97]
+
+    @pytest.mark.asyncio
+    async def test_classic_wkn_wins_over_alias(self):
+        dt95 = _cfg(
+            [
+                ("HP_MK1IstTemp", "11111111-1111-1111-1111-111111111111"),
+                ("HeatingCircuit_TemperatureActualValue", "9794d5c9-413c-45ec-a04c-f465d5ff63a0"),
+            ]
+        )
+        client = self._client(DEVICES_RUBIN_PRO, dt95=dt95)
+        await client.connect()
+
+        assert client._dp["flow_temp_mk1"] == "11111111-1111-1111-1111-111111111111"
+        assert "flow_temp_mk1" not in client._probation
+
+    def test_no_alias_for_writable_controls(self):
+        banned = {
+            "HeatingCircuit_EnergyMode",
+            "HeatingCircuit_TemperatureAdjust",
+            "BufferSystem_BivalenceControlTwe",
+            "BufferSystem_BivalenceControlHeating",
+        }
+        assert not banned & {w for wkns in _DP_TO_WKN.values() for w in wkns}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["energy_mode_mk1", "heating_curve_shift_mk1", "wez1_betriebsart", "dhw_setpoint"])
+    async def test_writable_keys_never_rerouted_to_heating_module(self, key, monkeypatch):
+        baseline = self._client(DEVICES_RUBIN_PRO)
+        await baseline.connect()
+        before = baseline._device_for(key)
+
+        monkeypatch.setitem(_DP_TO_WKN, key, [*_DP_TO_WKN[key], HEATING_CIRCUIT_ALIAS])
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+
+        assert client._device_for(key) == before
+        assert client._dp[key] == baseline._dp[key]
 
     @pytest.mark.asyncio
     async def test_probation_reset_on_reconnect(self):

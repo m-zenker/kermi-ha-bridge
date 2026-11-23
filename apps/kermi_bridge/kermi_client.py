@@ -94,28 +94,28 @@ _DP = {
 # Empty list = no WKN known; hardcoded GUID is kept as-is.
 _DP_TO_WKN: dict[str, list[str]] = {
     "hp_state": ["HP_HeatpumpState", "Rubin_CombinedHeatpumpState"],
-    "outside_temp": ["VolWo_Temperature_Sensor_S1_Value", "Aussentemperatur"],
+    "outside_temp": ["VolWo_Temperature_Sensor_S1_Value", "Aussentemperatur", "LuftTemperatur"],
     "outside_temp_avg": ["Aussentemperatur_gemittelt"],
     "compressor_power_kw": ["HP_AktuelleMotorleistungKW", "Rubin_CurrentPowerInverter"],
     "heating_output_kw": ["HP_HeatOutput", "Rubin_CurrentOutputCapacity"],
     "cop": ["HP_TotalCOP", "Rubin_CurrentCOP"],
     "cop_heating_avg": ["HP_HeatingWaterAverageCOP"],
     "scop": ["HP_SCOPGesamt"],
-    "flow_temp_mk1": ["HP_MK1IstTemp"],
+    "flow_temp_mk1": ["HP_MK1IstTemp", "HeatingCircuit_TemperatureActualValue"],
     "flow_temp_mk2": ["HP_MK2IstTemp"],
     "hot_water_temp": ["HP_TWETempIst", "BufferSystem_TweTemperatureActual"],
     "buffer_temp": ["HP_IstTempHW", "BufferSystem_HeatingTemperatureActual"],
     "heating_setpoint": ["HP_HeizwasserSollwertPanel", "BufferSystem_HeatingSetpoint"],
-    "setpoint_mk1": ["HP_MK1SollTempPanel"],
+    "setpoint_mk1": ["HP_MK1SollTempPanel", "HeatingCircuit_TemperatureSetpoint"],
     "smart_grid_status": ["HP_SmartGridStatus", "Rubin_PvIsActive"],
     "evu_status": [],
     "lifetime_electricity_kwh": ["HP_StrommengeGesamt"],
     "lifetime_heat_kwh": ["HP_WaermemengeGesamt"],
     "electricity_heating_kwh": ["HP_HeatingWaterElectricalEnergy"],
     "electricity_dhw_kwh": ["HP_HotWaterElectricalEnergy"],
-    "wez1_status": [],
+    "wez1_status": ["BufferSystem_BivalenceStateDetailTwe"],
     "wez1_operating_hours": ["X_Hours_Complete_H01"],
-    "wez2_status": [],
+    "wez2_status": ["BufferSystem_BivalenceStateDetailHeating"],
     "wez2_operating_hours": ["X_Hours_Complete_Heatersys"],
     "wez1_betriebsart": ["HP_BivBWBivalenceControl"],
     "wez2_betriebsart": ["HP_BivHZBivalenceControl"],
@@ -144,6 +144,37 @@ _DP_TO_WKN: dict[str, list[str]] = {
     "pv_available_power": ["Rubin_PvAvailablePower"],
     "heater_power": ["BufferSystem_HeaterRequestedElectricalPower"],
 }
+
+# Read-only aliases added for the x-change dynamic pro (reporter's catalogue). A key resolved through one of these is
+# read on probation (separate request) until the reporter has confirmed the values. LuftTemperatur is only on
+# probation if its DeviceId changes (its GUID equals the hardcoded one).
+_PROBATION_WKNS = frozenset(
+    {
+        "LuftTemperatur",
+        "HeatingCircuit_TemperatureActualValue",
+        "HeatingCircuit_TemperatureSetpoint",
+        "BufferSystem_BivalenceStateDetailTwe",
+        "BufferSystem_BivalenceStateDetailHeating",
+    }
+)
+
+# Keys with a set_* method (their write DeviceId comes from _device_for). The heating-module rule never touches them.
+_WRITABLE_DP_KEYS = frozenset(
+    {
+        "energy_mode_mk1",
+        "energy_mode_mk2",
+        "energy_mode_hk",
+        "wez1_betriebsart",
+        "wez2_betriebsart",
+        "dhw_setpoint",
+        "dhw_oneshot_setpoint",
+        "dhw_oneshot_trigger",
+        "quiet_mode",
+        "heating_curve_shift_mk1",
+        "heating_curve_shift_mk2",
+        "heating_curve_shift_hk",
+    }
+)
 
 _WEZ_TO_BETRIEBSART_DP = {1: "wez1_betriebsart", 2: "wez2_betriebsart"}
 
@@ -516,6 +547,12 @@ class KermiClient:
                         on_dt95 = wkn_to_dtype[wkn] == 95
                         if on_dt95 and ambiguous_heating and wkn.startswith("HeatingCircuit_"):
                             continue  # which module's heating circuit is unknown: keep the hardcoded GUID
+                        heating_side = (
+                            on_dt95 and "Twe" not in wkn and (wkn.startswith("HeatingCircuit_") or "Heating" in wkn)
+                        )
+                        if heating_side and dp_key in _WRITABLE_DP_KEYS:
+                            continue  # writes keep today's routing; no heating-module remap for control keys
+                        device_before = self._device_for(dp_key)
                         live_guid = wkn_to_guid[wkn]
                         old_guid = self._dp.get(dp_key)
                         if old_guid != live_guid:
@@ -534,6 +571,10 @@ class KermiClient:
                             self._dp_device[dp_key] = heating_device_id
                             if heating_device_id != self._dtype_device.get(95):
                                 self._probation.add(dp_key)
+                        if wkn in _PROBATION_WKNS and (
+                            wkn != "LuftTemperatur" or self._device_for(dp_key) != device_before
+                        ):
+                            self._probation.add(dp_key)
                         resolved += 1
                         break
 
