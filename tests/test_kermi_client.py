@@ -125,6 +125,80 @@ CONFIGS_RUBIN_DT95 = {
     ],
     "StatusCode": 0,
 }
+# x-change dynamic pro (issue #5 reporter): DT97 + two DT95 power modules, the DHW module listed FIRST, so
+# "first DT95" is the wrong module for heating-side datapoints. DeviceIds are made up.
+DEVICE_ID_PRO = "dddd0001-0000-0000-0000-000000000000"
+DEVICE_ID_PRO_DHW = "eeee0001-0000-0000-0000-000000000000"
+DEVICE_ID_PRO_HEATING = "ffff0001-0000-0000-0000-000000000000"
+DEVICES_RUBIN_PRO = {
+    "ResponseData": [
+        {"DeviceId": "00000000-0000-0000-0000-000000000000", "DeviceType": 0, "Name": "x-center"},
+        {"DeviceId": DEVICE_ID_PRO, "DeviceType": 97, "Name": "x-change dynamic pro"},
+        {
+            "DeviceId": DEVICE_ID_PRO_DHW,
+            "DeviceType": 95,
+            "Name": "Trinkwassererwärmung",
+            "CustomProperties": {"WizardAnswer": '{"BufferSystemType":2,"PowermoduleFunctionType":2}'},
+        },
+        {
+            "DeviceId": DEVICE_ID_PRO_HEATING,
+            "DeviceType": 95,
+            "Name": "Heizen",
+            "CustomProperties": {"WizardAnswer": '{"BufferSystemType":2,"PowermoduleFunctionType":1}'},
+        },
+    ],
+    "StatusCode": 0,
+}
+
+
+def _cfg(rows: list[tuple[str | None, str]]) -> dict:
+    return {"StatusCode": 0, "ResponseData": [{"WellKnownName": w, "DatapointConfigId": g} for w, g in rows]}
+
+
+# Rows copied verbatim (WKN, GUID) from the reporter's GetConfigsByDeviceType dump.
+CONFIGS_RUBIN_PRO_DT95 = _cfg(
+    [
+        ("BufferSystem_TweTemperatureActual", "06e61673-abc2-4671-9e5a-960809d1f326"),
+        ("BufferSystem_TweSetpoint", "8f7dd1c6-8e9c-4699-8d6e-3f561d947df4"),
+        ("BufferSystem_OneTimeTwe", "dc9d3f5e-c85d-4795-9825-ba83db747b30"),
+        ("BufferSystem_OneTimeTweSetpoint", "3bce582f-eba8-4cf5-8e1a-5674d95173bc"),
+        ("BufferSystem_HeatingTemperatureActual", "63b1281e-d5b2-406d-b6cd-6564e7168d18"),
+        ("BufferSystem_HeatingSetpoint", "6cce4a0e-df21-4113-8959-206a0f3be480"),
+        ("HeatingCircuit_TemperatureActualValue", "9794d5c9-413c-45ec-a04c-f465d5ff63a0"),
+        ("HeatingCircuit_TemperatureSetpoint", "3cffd21e-a1af-4d46-ac24-1c10f97c1b94"),
+        ("HeatingCircuit_EnergyMode", "29106ba2-3c72-40fd-8b04-e42f1615f9a7"),
+        ("HeatingCircuit_TemperatureAdjust", "6dafe512-c2ee-4c10-a85b-8da2fee077ca"),
+        ("BufferSystem_BivalenceStateDetailTwe", "664d6732-6c83-4717-acc4-af1e1aa7964b"),
+        ("BufferSystem_BivalenceControlTwe", "9acd1de3-2890-43cb-bec0-6a8a1dd077d8"),
+        ("BufferSystem_BivalenceStateDetailHeating", "ec8f599b-0141-49f2-83b6-31e4583c690c"),
+        ("BufferSystem_BivalenceControlHeating", "c2a2d496-1319-4a03-9c17-e53d0876c604"),
+        ("BufferSystem_HeaterRequestedElectricalPower", "e897d682-5459-4bc4-8fd3-8c6488b8546b"),
+        ("LuftTemperatur", "777c1a8e-ec1c-4a15-9bcc-4ec5b8e0e4f4"),
+        ("Aussentemperatur_gemittelt", "7b712484-4c0e-4b8d-9425-25f9f7072777"),
+        ("HP_Aussentemperatur_Saison", "e0ed80e9-ec5a-4c5e-941e-f4430448cb27"),
+        (None, "c1a53ede-f451-4cf5-941b-8111bd47034f"),  # Ext. WEZ Laufzeit (no WKN)
+    ]
+)
+CONFIGS_RUBIN_PRO_DT97 = _cfg(
+    [
+        ("Rubin_PvIsActive", "6bf1c28a-5f12-460d-9377-a0e7ac039cfd"),
+        ("Rubin_CombinedHeatpumpState", "f3966fa2-a25e-4cfe-a360-4749a0c5c1e0"),
+        ("Rubin_IsDefrostingState", "bfdf2dd1-66ac-4911-b8a6-5879bf97f35a"),
+        ("Rubin_CurrentOutputCapacity", "51a1db3b-59cc-4ff8-85b9-2cb596c89f82"),
+        ("Rubin_CurrentPowerInverter", "45111410-984c-4dcf-beab-acc8a81b376e"),
+        ("Rubin_CurrentCOP", "76b2a146-4cd6-477c-bf22-e420eeb51253"),
+        ("Rubin_CurrentCOPTwe", "7a367794-f294-4084-a2a0-41fe7463b382"),
+        ("Rubin_CurrentOutputCapacityHeating", "122849bf-342c-495c-a430-b422ff7ecf1b"),
+        ("Rubin_CurrentCOPHeating", "ccdbed24-11a1-4a35-a150-3a2a580d69ee"),
+        ("LuftTemperatur", "777c1a8e-ec1c-4a15-9bcc-4ec5b8e0e4f4"),
+        ("Rubin_Link_B16_Vorlauftemperatur_WP", "40e9f73c-7ebf-460c-9c95-e6ead91bbfb3"),
+        ("Rubin_Link_B17_Ruecklauftemperatur_WP", "9e627a13-e241-44ae-9c49-2e801c3d87a7"),
+        (None, "ea96c7b8-0040-44f0-a332-a9815e7d4061"),  # Aktuelle Temperaturspreizung Pufferladekreis (no WKN)
+        (None, "87d40d2b-e363-42bf-b25c-7deeeb2082c2"),  # Globaler Alarm (no WKN)
+        ("Rubin_OperationHoursCompressor", "7d291fb2-8756-4d80-b3d6-d71c9575ae88"),
+    ]
+)
+
 CONFIGS_EMPTY = {"ResponseData": [], "StatusCode": 0}
 # A classic catalogue listing every hardcoded GUID: nothing is "unconfirmed", so reads stay a single request.
 CONFIGS_CLASSIC_FULL = {
@@ -2474,3 +2548,234 @@ class TestSingleFlightRelogin:
 
         assert state["logins"] == 1
         assert client._connected is True
+
+
+# ── x-change dynamic pro: DeviceType 95 module routing + probation ─────────────
+
+# Captured on the base commit (41645f2) by running each fixture through connect() before the routing change.
+GOLDEN_RUBIN = {
+    "hp_state": DEVICE_ID_RUBIN,
+    "outside_temp": DEVICE_ID_RUBIN,
+    "outside_temp_avg": DEVICE_ID_RUBIN,
+    "compressor_power_kw": DEVICE_ID_RUBIN,
+    "heating_output_kw": DEVICE_ID_RUBIN,
+    "cop": DEVICE_ID_RUBIN,
+    "cop_heating_avg": DEVICE_ID_RUBIN,
+    "scop": DEVICE_ID_RUBIN,
+    "flow_temp_mk1": DEVICE_ID_RUBIN,
+    "flow_temp_mk2": DEVICE_ID_RUBIN,
+    "hot_water_temp": DEVICE_ID_BUFFER,
+    "buffer_temp": DEVICE_ID_BUFFER,
+    "heating_setpoint": DEVICE_ID_RUBIN,
+    "setpoint_mk1": DEVICE_ID_RUBIN,
+    "smart_grid_status": DEVICE_ID_RUBIN,
+    "evu_status": DEVICE_ID_RUBIN,
+    "lifetime_electricity_kwh": DEVICE_ID_RUBIN,
+    "lifetime_heat_kwh": DEVICE_ID_RUBIN,
+    "electricity_heating_kwh": DEVICE_ID_RUBIN,
+    "electricity_dhw_kwh": DEVICE_ID_RUBIN,
+    "wez1_status": DEVICE_ID_RUBIN,
+    "wez1_operating_hours": DEVICE_ID_RUBIN,
+    "wez2_status": DEVICE_ID_RUBIN,
+    "wez2_operating_hours": DEVICE_ID_RUBIN,
+    "wez1_betriebsart": DEVICE_ID_RUBIN,
+    "wez2_betriebsart": DEVICE_ID_RUBIN,
+    "wp_return_temp": DEVICE_ID_RUBIN,
+    "wp_flow_temp_lc": DEVICE_ID_RUBIN,
+    "cop_heating_live": DEVICE_ID_RUBIN,
+    "cop_dhw_live": DEVICE_ID_RUBIN,
+    "global_alarm": DEVICE_ID_RUBIN,
+    "alarm_number": DEVICE_ID_RUBIN,
+    "fan_power": DEVICE_ID_RUBIN,
+    "dhw_oneshot_setpoint": DEVICE_ID_RUBIN,
+    "energy_mode_mk1": DEVICE_ID_RUBIN,
+    "energy_mode_mk2": DEVICE_ID_RUBIN,
+    "energy_mode_hk": DEVICE_ID_RUBIN,
+    "dhw_setpoint": DEVICE_ID_BUFFER,
+    "dhw_oneshot_trigger": DEVICE_ID_RUBIN,
+    "quiet_mode": DEVICE_ID_RUBIN,
+    "heating_curve_shift_mk1": DEVICE_ID_RUBIN,
+    "heating_curve_shift_mk2": DEVICE_ID_RUBIN,
+    "heating_curve_shift_hk": DEVICE_ID_RUBIN,
+    "is_defrosting": DEVICE_ID_RUBIN,
+}
+GOLDEN_RUBIN_SPLIT = {
+    **GOLDEN_RUBIN,
+    "hot_water_temp": DEVICE_ID_BUFFER_DHW,
+    "dhw_setpoint": DEVICE_ID_BUFFER_DHW,
+}
+# Keys this plan deliberately re-routes on each fixture. None: in DEVICES_RUBIN there is one DT95; in
+# DEVICES_RUBIN_SPLIT the heating module (PowermoduleFunctionType 1) already is the first DT95.
+REROUTED_RUBIN: dict[str, str] = {}
+REROUTED_RUBIN_SPLIT: dict[str, str] = {}
+
+HEATING_CIRCUIT_ALIAS = "HeatingCircuit_TemperatureActualValue"
+PROBATION_INFO = "datapoint(s) on probation (new mapping)"
+AMBIGUOUS_INFO = "cannot identify a single heating power module"
+
+
+def _dt95(device_id: str, function_type: int | None) -> dict:
+    dev: dict = {"DeviceId": device_id, "DeviceType": 95, "Name": f"PM {device_id[:4]}"}
+    if function_type is not None:
+        dev["CustomProperties"] = {
+            "WizardAnswer": f'{{"BufferSystemType":2,"PowermoduleFunctionType":{function_type}}}'
+        }
+    return dev
+
+
+class TestRubinProMappings:
+    """DT95 heating-side WKNs go to the heating power module; every re-mapped key is read on probation."""
+
+    @staticmethod
+    def _client(devices: dict, dt95: dict = CONFIGS_RUBIN_PRO_DT95, dt97: dict = CONFIGS_RUBIN_PRO_DT97) -> KermiClient:
+        session = _FakeSession(
+            post=[_mock_response(LOGIN_OK), _mock_response(dt95), _mock_response(dt97)],
+            get=[_mock_response(devices)],
+        )
+        return _client_with_session(session)
+
+    @staticmethod
+    def _alias_flow_temp(monkeypatch) -> None:
+        # Task 2 adds this alias for real; here it exercises the HeatingCircuit_* routing/skip path.
+        monkeypatch.setitem(_DP_TO_WKN, "flow_temp_mk1", [*_DP_TO_WKN["flow_temp_mk1"], HEATING_CIRCUIT_ALIAS])
+
+    @pytest.mark.asyncio
+    async def test_heating_wkn_routes_to_heating_module(self, monkeypatch, caplog):
+        caplog.set_level(logging.INFO)
+        self._alias_flow_temp(monkeypatch)
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+
+        assert client._dtype_device[95] == DEVICE_ID_PRO_DHW  # the trap: first DT95 is the DHW module
+        assert client._device_for("buffer_temp") == DEVICE_ID_PRO_HEATING
+        assert client._device_for("heating_setpoint") == DEVICE_ID_PRO_HEATING
+        assert client._device_for("flow_temp_mk1") == DEVICE_ID_PRO_HEATING
+        assert client._dp["flow_temp_mk1"] == "9794d5c9-413c-45ec-a04c-f465d5ff63a0"
+        assert client._device_for("hot_water_temp") == DEVICE_ID_PRO_DHW
+        assert client._device_for("dhw_setpoint") == DEVICE_ID_PRO_DHW
+        assert client._device_for("hp_state") == DEVICE_ID_PRO
+        # Neither Twe nor Heating: stays on the first DT95 (heater_power is deferred, see plan non-goals).
+        assert client._device_for("outside_temp_avg") == DEVICE_ID_PRO_DHW
+        assert client._device_for("heater_power") == DEVICE_ID_PRO_DHW
+        assert {"buffer_temp", "heating_setpoint", "flow_temp_mk1"} <= client._probation <= client._unconfirmed
+        assert not client._probation & {"hot_water_temp", "dhw_setpoint", "outside_temp_avg", "heater_power"}
+        assert [r for r in caplog.records if PROBATION_INFO in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_probation_not_applied_when_catalogue_unhealthy(self):
+        client = self._client(DEVICES_RUBIN_PRO, dt97=CONFIGS_EMPTY)
+        await client.connect()
+
+        assert client._device_for("buffer_temp") == DEVICE_ID_PRO_HEATING
+        assert client._unconfirmed == set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["005_named", "005_unnamed", "other_named", "other_unnamed"])
+    async def test_probation_key_rejected_only_costs_itself(self, mode):
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+        assert "buffer_temp" in client._probation
+        bad = client._dp["buffer_temp"]
+        code = "EX_LO_DATAPOINT_005" if mode.startswith("005") else "EX_LO_SOMETHING_ELSE"
+        named = mode.endswith("_named")
+
+        async def fake(endpoint: str, payload: dict) -> dict:
+            resp = await inner(endpoint, payload)
+            if resp["StatusCode"] != 0:
+                resp["ExceptionData"] = {"ErrorCode": code, **({"Data": {"ConfigId": bad}} if named else {})}
+            return resp
+
+        inner = _ReadFake(bad={bad})
+        clock = [1000.0]
+        client._post = fake
+        client._clock = lambda: clock[0]
+        present = [k for k in _READ_DATAPOINTS if k in client._dp]
+        confirmed_guids = {client._dp[k] for k in present if k not in client._unconfirmed}
+        assert bad not in confirmed_guids
+
+        for _poll in range(2):
+            start = len(inner.sent)
+            sensors = await client.read_sensors()
+            sent = inner.sent[start:]
+            assert sum(1 for req in sent if set(req) & confirmed_guids) == 1  # confirmed batch sent once, untouched
+            assert sensors.buffer_temp is None
+            lost = {"buffer_temp"} if code == "EX_LO_DATAPOINT_005" else client._unconfirmed
+            for key in present:
+                if key not in lost:
+                    assert getattr(sensors, key) is not None, key
+            clock[0] += 60.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "dt95s",
+        [
+            [_dt95(DEVICE_ID_PRO_DHW, 2), _dt95(DEVICE_ID_PRO_HEATING, 1), _dt95(DEVICE_ID_BUFFER, 1)],
+            [_dt95(DEVICE_ID_PRO_DHW, None), _dt95(DEVICE_ID_PRO_HEATING, None)],
+        ],
+        ids=["two_heating_modules", "no_wizard_answer"],
+    )
+    async def test_cannot_identify_heating_module(self, dt95s, monkeypatch, caplog):
+        caplog.set_level(logging.INFO)
+        self._alias_flow_temp(monkeypatch)
+        devices = {"StatusCode": 0, "ResponseData": [DEVICES_RUBIN_PRO["ResponseData"][1], *dt95s]}
+        client = self._client(devices)
+        await client.connect()
+
+        first = client._dtype_device[95]
+        assert first == DEVICE_ID_PRO_DHW
+        assert client._device_for("buffer_temp") == first
+        assert client._device_for("heating_setpoint") == first
+        assert client._dp["flow_temp_mk1"] == _DP["flow_temp_mk1"]  # HeatingCircuit_* not mapped
+        assert client._device_for("flow_temp_mk1") == DEVICE_ID_PRO  # hardcoded GUID: primary device, as before
+        assert client._probation == set()
+        heating_count = sum(1 for d in dt95s if '"PowermoduleFunctionType":1' in str(d.get("CustomProperties")))
+        msgs = [r.getMessage() for r in caplog.records if AMBIGUOUS_INFO in r.getMessage()]
+        assert msgs == [
+            f"Kermi: {AMBIGUOUS_INFO} ({heating_count} found among {len(dt95s)}) — not mapping HeatingCircuit_* datapoints"
+        ]
+        assert all(r.levelno == logging.INFO for r in caplog.records if AMBIGUOUS_INFO in r.getMessage())
+
+    @pytest.mark.asyncio
+    async def test_single_dt95_unchanged(self, monkeypatch, caplog):
+        caplog.set_level(logging.INFO)
+        self._alias_flow_temp(monkeypatch)
+        client = self._client(DEVICES_RUBIN, CONFIGS_RUBIN_DT95, CONFIGS_RUBIN_DT97)
+        await client.connect()
+
+        routing = {k: client._device_for(k) for k in client._dp}
+        assert routing == {**GOLDEN_RUBIN, **REROUTED_RUBIN}
+        assert client._probation == set()
+        assert not [r for r in caplog.records if AMBIGUOUS_INFO in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_split_dt95_golden(self, caplog):
+        caplog.set_level(logging.INFO)
+        client = self._client(DEVICES_RUBIN_SPLIT, CONFIGS_RUBIN_DT95, CONFIGS_RUBIN_DT97)
+        await client.connect()
+
+        routing = {k: client._device_for(k) for k in client._dp}
+        assert routing == {**GOLDEN_RUBIN_SPLIT, **REROUTED_RUBIN_SPLIT}
+        assert client._probation == set()
+        assert not [r for r in caplog.records if AMBIGUOUS_INFO in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_probation_reset_on_reconnect(self):
+        # Second connect: GetAllDevices answers, but the catalogue fetch fails — nothing may survive from the first.
+        session = _FakeSession(
+            post=[
+                _mock_response(LOGIN_OK),
+                _mock_response(CONFIGS_RUBIN_PRO_DT95),
+                _mock_response(CONFIGS_RUBIN_PRO_DT97),
+                _mock_response(LOGIN_OK),
+            ],
+            get=[_mock_response(DEVICES_RUBIN_PRO), _mock_response(DEVICES_RUBIN_PRO)],
+        )
+        client = _client_with_session(session)
+        await client.connect()
+        assert client._probation
+
+        await client.connect()
+
+        assert client._probation == set()
+        assert client._unconfirmed == set()
+        assert client._device_for("buffer_temp") == DEVICE_ID_PRO

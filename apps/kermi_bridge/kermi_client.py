@@ -365,6 +365,7 @@ class KermiClient:
         self._dtype_device: dict[int, str] = {}  # DeviceType → first DeviceId (set at connect)
         self._dp_device: dict[str, str] = {}  # dp_key → specific DeviceId (overrides dtype routing)
         self._unconfirmed: set[str] = set()  # read/control dp_keys whose GUID a healthy catalogue does not list
+        self._probation: set[str] = set()  # dp_keys whose GUID/DeviceId a new mapping changed; read separately
         self._bad_until: dict[str, float] = {}  # unconfirmed dp_key → clock deadline while the device rejects it
         self._main_ok_at: float | None = None  # clock time of the last successful ReadValues (any request)
         self._clock: Callable[[], float] = time.monotonic
@@ -400,6 +401,7 @@ class KermiClient:
         self._dtype_device = {}
         self._dp_device = {}
         self._unconfirmed = set()
+        self._probation = set()
         self._bad_until = {}
         self._main_ok_at = None
         self._extra_failing = False
@@ -475,23 +477,45 @@ class KermiClient:
                         wkn_to_guid[wkn] = guid.lower()
                         wkn_to_dtype[wkn] = dtype
 
-            # On Rubin firmware, DeviceType 95 has separate Heating and DHW device instances.
-            # PowermoduleFunctionType == 2 in WizardAnswer identifies the DHW (TWE) device.
+            # On Rubin firmware, DeviceType 95 has separate Heating and DHW device instances (power modules).
+            # PowermoduleFunctionType in WizardAnswer: 2 = DHW (TWE), 1 = heating.
             dhw_device_id: str | None = None
+            dt95_devices: list[str] = []
+            heating_device_ids: list[str] = []
             for device in devices:
                 if device.get("DeviceType") == 95:
+                    dt95_devices.append(device["DeviceId"])
                     wizard_str = (device.get("CustomProperties") or {}).get("WizardAnswer", "")
                     if wizard_str:
                         try:
-                            if json.loads(wizard_str).get("PowermoduleFunctionType") == 2:
-                                dhw_device_id = device["DeviceId"]
+                            function_type = json.loads(wizard_str).get("PowermoduleFunctionType")
                         except (ValueError, AttributeError):
-                            pass
+                            continue
+                        if function_type == 2:
+                            dhw_device_id = device["DeviceId"]
+                        elif function_type == 1:
+                            heating_device_ids.append(device["DeviceId"])
+            # Heating-side DT95 datapoints go to the heating module only if exactly one is identified.
+            heating_device_id: str | None = None
+            if len(dt95_devices) >= 2:
+                if len(heating_device_ids) == 1:
+                    heating_device_id = heating_device_ids[0]
+                else:
+                    _LOGGER.info(
+                        "Kermi: cannot identify a single heating power module (%d found among %d)"
+                        " — not mapping HeatingCircuit_* datapoints",
+                        len(heating_device_ids),
+                        len(dt95_devices),
+                    )
+            ambiguous_heating = len(dt95_devices) >= 2 and heating_device_id is None
 
             resolved = 0
             for dp_key, wkns in _DP_TO_WKN.items():
                 for wkn in wkns:
                     if wkn in wkn_to_guid:
+                        on_dt95 = wkn_to_dtype[wkn] == 95
+                        if on_dt95 and ambiguous_heating and wkn.startswith("HeatingCircuit_"):
+                            continue  # which module's heating circuit is unknown: keep the hardcoded GUID
                         live_guid = wkn_to_guid[wkn]
                         old_guid = self._dp.get(dp_key)
                         if old_guid != live_guid:
@@ -504,8 +528,12 @@ class KermiClient:
                             )
                         self._dp[dp_key] = live_guid
                         self._dp_dtype[dp_key] = wkn_to_dtype[wkn]
-                        if wkn_to_dtype[wkn] == 95 and "Twe" in wkn and dhw_device_id:
+                        if on_dt95 and "Twe" in wkn and dhw_device_id:
                             self._dp_device[dp_key] = dhw_device_id
+                        elif on_dt95 and heating_device_id and (wkn.startswith("HeatingCircuit_") or "Heating" in wkn):
+                            self._dp_device[dp_key] = heating_device_id
+                            if heating_device_id != self._dtype_device.get(95):
+                                self._probation.add(dp_key)
                         resolved += 1
                         break
 
@@ -530,6 +558,15 @@ class KermiClient:
                         len(self._unconfirmed),
                         ", ".join(sorted(self._unconfirmed)),
                     )
+                # Keys a new mapping moved are read in the separate request too, even though the catalogue lists
+                # them: the device's answer to a listed GUID sent with the wrong DeviceId is unverified.
+                if self._probation:
+                    _LOGGER.info(
+                        "Kermi: %d datapoint(s) on probation (new mapping), read separately: %s",
+                        len(self._probation),
+                        ", ".join(sorted(self._probation)),
+                    )
+                self._unconfirmed |= self._probation
             else:
                 _LOGGER.info("Kermi: device catalogue unhealthy or empty — not classifying datapoints")
         except Exception as exc:
