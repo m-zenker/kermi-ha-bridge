@@ -569,22 +569,42 @@ class KermiClient:
     async def _read_items(self, keys: list[str]) -> tuple[dict, list[dict]]:
         """Read ``keys``: confirmed GUIDs in one request (errors propagate), unconfirmed ones in a second.
 
-        Returns the confirmed response dict (``{"StatusCode": 0, "ResponseData": []}`` if none was sent) and the
+        Returns the confirmed response dict (``{"StatusCode": 0, "ResponseData": []}`` if none succeeded) and the
         merged ``ResponseData`` items. The second request only runs for keys that are not backing off.
+
+        If the device rejects the confirmed batch naming exactly one of its GUIDs (``EX_LO_DATAPOINT_005``), that
+        key is demoted to unconfirmed until the next ``connect()`` and the batch is re-sent without it; each
+        demotion shrinks the batch, so this ends. Any other rejection propagates unchanged.
         """
         now = self._clock()
         present = [k for k in keys if self._dp.get(k) is not None]
         confirmed = [k for k in present if k not in self._unconfirmed]
-        extra = [k for k in present if k in self._unconfirmed and self._bad_until.get(k, 0.0) <= now]
         main: dict = {"StatusCode": 0, "ResponseData": []}
         items: list[dict] = []
-        if confirmed:
-            main = await self._post("Datapoint/ReadValues", self._read_payload(confirmed))
-            self._check_read_status(main)
-            items = list(main.get("ResponseData") or [])
+        confirmed_ok = False
+        while confirmed:
+            try:
+                data = await self._post("Datapoint/ReadValues", self._read_payload(confirmed))
+                self._check_read_status(data)
+            except KermiReadError as exc:
+                matches = [k for k in confirmed if exc.config_id and self._dp[k].lower() == exc.config_id]
+                if exc.error_code != _ERR_UNKNOWN_DATAPOINT or len(matches) != 1:
+                    raise
+                self._unconfirmed.add(matches[0])
+                confirmed.remove(matches[0])
+                _LOGGER.warning(
+                    "Kermi: datapoint listed in the device catalogue but rejected, reading it separately: %s",
+                    matches[0],
+                )
+                continue
+            main = data
+            items = list(data.get("ResponseData") or [])
             self._main_ok_at = self._clock()
+            confirmed_ok = True
+            break
+        extra = [k for k in present if k in self._unconfirmed and self._bad_until.get(k, 0.0) <= now]
         if extra:
-            items += await self._read_extra(extra, confirmed_ok=bool(confirmed))
+            items += await self._read_extra(extra, confirmed_ok=confirmed_ok)
         return main, items
 
     async def _read_extra(self, keys: list[str], *, confirmed_ok: bool) -> list[dict]:

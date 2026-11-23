@@ -1951,6 +1951,176 @@ class TestRejectedConfigId:
         assert set(client._bad_until) == {keys[0]}
         assert calls["n"] == 3
 
+    # ── demotion of a listed-but-rejected confirmed key ───────────────────
+
+    DEMOTE_WARNING = "Kermi: datapoint listed in the device catalogue but rejected, reading it separately: "
+
+    async def _setup_listed(self, bad_keys: list[str], **fake_kwargs: Any):
+        """Every key is listed in the catalogue (nothing unconfirmed); the device still rejects ``bad_keys``."""
+        client, _, clock = await TestUnconfirmedSplit()._connected()
+        assert client._unconfirmed == set()
+        fake = _NamingFake(bad={client._dp[k] for k in bad_keys}, **fake_kwargs)
+        client._post = fake
+        return client, fake, clock
+
+    def _demote_warnings(self, caplog) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.WARNING and r.getMessage().startswith(self.DEMOTE_WARNING)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "key", "batch"),
+        [("read_control", "dhw_setpoint", _CONTROL_DATAPOINTS), ("read_sensors", "outside_temp", None)],
+    )
+    async def test_confirmed_rejection_with_listed_guid_demotes_and_retries(self, method, key, batch, caplog):
+        client, fake, _ = await self._setup_listed([key])
+        batch = [k for k in (batch or _READ_DATAPOINTS) if client._dp.get(k) is not None]
+        rest = [client._dp[k] for k in batch if k != key]
+
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            result = await getattr(client, method)()
+
+        assert key in client._unconfirmed
+        assert fake.sent[0] == [client._dp[k] for k in batch]  # original confirmed batch, rejected
+        assert fake.sent[1] == rest  # confirmed batch re-sent without the demoted key
+        assert fake.sent[2] == [client._dp[key]]  # extra request with it (rejected -> backoff)
+        assert len(fake.sent) == 3
+        assert key in client._bad_until
+        assert self._demote_warnings(caplog) == [self.DEMOTE_WARNING + key]
+        if method == "read_control":
+            assert key not in result and set(result) == set(batch) - {key}  # other control values survive
+        else:
+            assert result.outside_temp is None and result.cop == 1.0
+
+        n = len(fake.sent)
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            await getattr(client, method)()
+        assert fake.sent[n:] == [rest]  # next poll: confirmed batch once, without it; it is backing off
+        assert self._demote_warnings(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_confirmed_rejection_config_id_unknown_propagates(self):
+        client, fake, _ = await self._setup_listed(["dhw_setpoint"], named="99999999-0000-0000-0000-000000000000")
+
+        with pytest.raises(KermiReadError):
+            await client.read_control()
+
+        assert len(fake.sent) == 1
+        assert client._unconfirmed == set()
+
+    @pytest.mark.asyncio
+    async def test_confirmed_rejection_without_config_id_propagates(self):
+        client, fake, _ = await self._setup_listed(["dhw_setpoint"], name_limit=0)
+
+        with pytest.raises(KermiReadError):
+            await client.read_control()
+
+        assert len(fake.sent) == 1
+        assert client._unconfirmed == set()
+
+    @pytest.mark.asyncio
+    async def test_several_listed_rejections_demoted_in_one_poll(self, caplog):
+        bad = self.ORDERED[8:12]
+        client, fake, _ = await self._setup_listed(bad)
+
+        with caplog.at_level(logging.DEBUG, logger="kermi_bridge.kermi_client"):
+            sensors = await client.read_sensors()
+
+        assert sensors.outside_temp == 1.0
+        assert client._unconfirmed == set(bad)
+        bad_guids = {client._dp[k] for k in bad}
+        confirmed_sends = [s for s in fake.sent if not set(s) <= bad_guids]
+        assert len(confirmed_sends) == 5  # four rejections, one success
+        assert [len(s) for s in confirmed_sends] == [len(confirmed_sends[0]) - i for i in range(5)]
+        assert fake.sent[:5] == confirmed_sends  # all confirmed requests come before the extra one
+        assert set(fake.sent[5]) == bad_guids
+        assert sorted(self._demote_warnings(caplog)) == sorted(self.DEMOTE_WARNING + k for k in bad)
+
+        n = len(fake.sent)
+        await client.read_sensors()
+        assert len(fake.sent) - n == 1  # next poll: one confirmed request, the demoted keys are backing off
+        assert not set(fake.sent[n]) & bad_guids
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("via", ["response", "raised"])
+    async def test_confirmed_rejection_other_error_code_propagates(self, via):
+        guid = _DP["dhw_setpoint"]
+        if via == "response":
+            other = {"StatusCode": 1, "ExceptionData": {"ErrorCode": "EX_OTHER", "Data": {"ConfigId": guid}}}
+            client, fake, _ = await self._setup_listed(["dhw_setpoint"], overrides={0: other})
+        else:  # defence in depth: a KermiReadError carrying a ConfigId with another code is still not a GUID problem
+            client, fake, _ = await self._setup_listed(["dhw_setpoint"])
+            fake.raises = KermiReadError("rejected", config_id=guid, error_code="EX_OTHER")
+
+        with pytest.raises(KermiReadError) as ei:
+            await client.read_control()
+
+        assert ei.value.error_code == "EX_OTHER"
+        assert len(fake.sent) == 1
+        assert client._unconfirmed == set()
+
+    @pytest.mark.asyncio
+    async def test_single_key_read_values_demoted_key(self):
+        client, fake, _ = await self._setup_listed(["dhw_setpoint"])
+
+        assert await client.read_values(["dhw_setpoint"]) == {}
+
+        guid = client._dp["dhw_setpoint"]
+        assert fake.sent == [[guid], [guid]]  # rejected confirmed request, then the extra one; no empty request
+        assert "dhw_setpoint" in client._unconfirmed
+
+        # same situation on a fresh connection, but the extra request fails on the network: it propagates
+        client, fake, _ = await self._setup_listed(["dhw_setpoint"])
+        calls = {"n": 0}
+
+        async def flaky(endpoint, payload):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise KermiConnectionError("timeout")
+            return await fake(endpoint, payload)
+
+        client._post = flaky
+        with pytest.raises(KermiConnectionError) as ei:
+            await client.read_values(["dhw_setpoint"])
+        assert not isinstance(ei.value, KermiReadError)
+        assert calls["n"] == 2
+        assert all(fake.sent)
+
+    @pytest.mark.asyncio
+    async def test_reconnect_clears_demotion(self):
+        client, _, _ = await self._setup_listed(["dhw_setpoint"])
+        await client.read_control()
+        assert "dhw_setpoint" in client._unconfirmed
+
+        del client._post  # back to the real _post for the catalogue requests
+        client._session = _FakeSession(
+            post=[
+                _mock_response(LOGIN_OK),
+                _mock_response(TestUnconfirmedSplit._catalogue([TestUnconfirmedSplit.DUMMY_GUID])),
+                _mock_response(TestUnconfirmedSplit._catalogue(TestUnconfirmedSplit._all_guids_except())),
+            ],
+            get=[_mock_response(DEVICES_RUBIN)],
+        )
+        await client.connect()
+
+        assert client._unconfirmed == set()
+        assert "dhw_setpoint" not in client._bad_until
+
+    @pytest.mark.asyncio
+    async def test_write_to_demoted_control_key_sends_guid(self):
+        client, fake, _ = await self._setup_listed(["dhw_setpoint"])
+        await client.read_control()
+        assert "dhw_setpoint" in client._unconfirmed
+        fake.bad = set()  # the write itself is accepted
+
+        await client.set_dhw_setpoint(55.0)
+
+        assert fake.items[-1][0]["DatapointConfigId"] == client._dp["dhw_setpoint"]
+
 
 class TestReadSensorsRubin:
     @pytest.mark.asyncio
