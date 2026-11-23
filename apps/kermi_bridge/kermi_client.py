@@ -545,7 +545,6 @@ class KermiClient:
                         len(heating_device_ids),
                         len(dt95_devices),
                     )
-            ambiguous_heating = len(dt95_devices) >= 2 and heating_device_id is None
 
             resolved = 0
             wkn_resolved: set[str] = set()
@@ -553,8 +552,15 @@ class KermiClient:
                 for wkn in wkns:
                     if wkn in wkn_to_guid:
                         on_dt95 = wkn_to_dtype[wkn] == 95
-                        if on_dt95 and ambiguous_heating and wkn.startswith("HeatingCircuit_"):
-                            continue  # which module's heating circuit is unknown: keep the hardcoded GUID
+                        # With several DT95 modules, a module-specific WKN (HeatingCircuit_*, WEZ status) whose target
+                        # module (DHW for "Twe", heating otherwise) is not identified keeps the hardcoded GUID: a
+                        # value from the wrong module is worse than none. LuftTemperatur is not module-specific.
+                        module_specific = wkn.startswith("HeatingCircuit_") or (
+                            wkn in _PROBATION_WKNS and wkn != "LuftTemperatur"
+                        )
+                        if on_dt95 and module_specific and len(dt95_devices) >= 2:
+                            if (dhw_device_id if "Twe" in wkn else heating_device_id) is None:
+                                continue
                         heating_side = (
                             on_dt95 and "Twe" not in wkn and (wkn.startswith("HeatingCircuit_") or "Heating" in wkn)
                         )
@@ -575,7 +581,7 @@ class KermiClient:
                         self._dp_dtype[dp_key] = wkn_to_dtype[wkn]
                         if on_dt95 and "Twe" in wkn and dhw_device_id:
                             self._dp_device[dp_key] = dhw_device_id
-                        elif on_dt95 and heating_device_id and (wkn.startswith("HeatingCircuit_") or "Heating" in wkn):
+                        elif heating_side and heating_device_id:
                             self._dp_device[dp_key] = heating_device_id
                             if heating_device_id != self._dtype_device.get(95):
                                 self._probation.add(dp_key)

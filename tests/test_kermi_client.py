@@ -2777,6 +2777,7 @@ class TestRubinProMappings:
         ids=["two_heating_modules", "no_wizard_answer"],
     )
     async def test_cannot_identify_heating_module(self, dt95s, monkeypatch, caplog):
+        dhw_identified = '"PowermoduleFunctionType":2' in str(dt95s[0].get("CustomProperties"))
         caplog.set_level(logging.INFO)
         self._alias_flow_temp(monkeypatch)
         devices = {"StatusCode": 0, "ResponseData": [DEVICES_RUBIN_PRO["ResponseData"][1], *dt95s]}
@@ -2789,14 +2790,43 @@ class TestRubinProMappings:
         assert client._device_for("heating_setpoint") == first
         assert client._dp["flow_temp_mk1"] == _DP["flow_temp_mk1"]  # HeatingCircuit_* not mapped
         assert client._device_for("flow_temp_mk1") == DEVICE_ID_PRO  # hardcoded GUID: primary device, as before
-        # The new-GUID WEZ status aliases (not HeatingCircuit_*) and the GUID fallbacks are mapped; all on probation.
-        assert client._probation == {"wez1_status", "wez2_status", "global_alarm", "temp_spread"}
+        # WEZ 2 status lives on the unidentified heating module: not mapped, keeps the hardcoded GUID. WEZ 1 status is
+        # mapped only if the DHW module is identified. The GUID fallbacks are mapped; all mapped keys on probation.
+        assert client._dp["wez2_status"] == _DP["wez2_status"]
+        assert client._device_for("wez2_status") == DEVICE_ID_PRO
+        if dhw_identified:
+            assert client._device_for("wez1_status") == DEVICE_ID_PRO_DHW
+            assert client._probation == {"wez1_status", "global_alarm", "temp_spread"}
+        else:
+            assert client._dp["wez1_status"] == _DP["wez1_status"]
+            assert client._probation == {"global_alarm", "temp_spread"}
         heating_count = sum(1 for d in dt95s if '"PowermoduleFunctionType":1' in str(d.get("CustomProperties")))
         msgs = [r.getMessage() for r in caplog.records if AMBIGUOUS_INFO in r.getMessage()]
         assert msgs == [
             f"Kermi: {AMBIGUOUS_INFO} ({heating_count} found among {len(dt95s)}) — not mapping HeatingCircuit_* datapoints"
         ]
         assert all(r.levelno == logging.INFO for r in caplog.records if AMBIGUOUS_INFO in r.getMessage())
+
+    @pytest.mark.asyncio
+    async def test_cannot_identify_dhw_module(self):
+        # Heating module identified, DHW module has no WizardAnswer: WEZ 1 status (a "Twe" WKN) is not mapped, as a
+        # value read from the heating module would be wrong; WEZ 2 status still goes to the heating module.
+        devices = {
+            "StatusCode": 0,
+            "ResponseData": [
+                DEVICES_RUBIN_PRO["ResponseData"][1],
+                _dt95(DEVICE_ID_PRO_DHW, None),
+                _dt95(DEVICE_ID_PRO_HEATING, 1),
+            ],
+        }
+        client = self._client(devices)
+        await client.connect()
+
+        assert client._dp["wez1_status"] == _DP["wez1_status"]
+        assert client._device_for("wez1_status") == DEVICE_ID_PRO
+        assert "wez1_status" not in client._probation
+        assert client._device_for("wez2_status") == DEVICE_ID_PRO_HEATING
+        assert "wez2_status" in client._probation
 
     @pytest.mark.asyncio
     async def test_single_dt95_unchanged(self, monkeypatch, caplog):
