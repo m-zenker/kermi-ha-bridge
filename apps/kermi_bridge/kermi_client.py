@@ -223,6 +223,7 @@ _CONTROL_DATAPOINTS = [
 _UNCONFIRMED_BACKOFF_S = 3600.0
 _SESSION_OK_WINDOW_S = 600.0
 _MAX_BISECT_REQUESTS = 12  # cap on extra requests spent finding which rejected GUIDs are invalid
+_ERR_UNKNOWN_DATAPOINT = "EX_LO_DATAPOINT_005"  # ReadValues ErrorCode for a GUID the device does not know
 
 
 class EnergyMode(IntEnum):
@@ -321,8 +322,8 @@ class KermiReadError(KermiConnectionError):
     """A ReadValues call returned StatusCode != 0 (subclass of KermiConnectionError by design: a failed
     main read counts as a connection failure in the poll; the control read catches it locally).
 
-    ``error_code`` is ``ExceptionData.ErrorCode``; ``config_id`` (lowercased) is the GUID the device named as unknown,
-    set only for ``EX_LO_DATAPOINT_005``."""
+    ``error_code`` is ``ExceptionData.ErrorCode`` (as str); ``config_id`` (lowercased) is the GUID the device named
+    as unknown, set only for ``EX_LO_DATAPOINT_005``."""
 
     def __init__(self, message: str, config_id: str | None = None, error_code: str | None = None) -> None:
         super().__init__(message)
@@ -642,7 +643,7 @@ class KermiClient:
         remaining = list(keys)
         budget = _MAX_BISECT_REQUESTS
         while True:
-            if exc.error_code is not None and exc.error_code != "EX_LO_DATAPOINT_005":
+            if exc.error_code is not None and exc.error_code != _ERR_UNKNOWN_DATAPOINT:
                 _LOGGER.debug("Kermi: unconfirmed read rejected for another reason, not isolating: %s", exc)
                 break
             matches = [k for k in remaining if exc.config_id and self._dp[k].lower() == exc.config_id]
@@ -717,7 +718,11 @@ class KermiClient:
                 try:
                     data = await self._post("Datapoint/ReadValues", self._read_payload(half))
                     self._check_read_status(data)
-                except KermiReadError:
+                except KermiReadError as exc:
+                    if exc.error_code is not None and exc.error_code != _ERR_UNKNOWN_DATAPOINT:
+                        _LOGGER.debug("Kermi: bisection stopped, rejection is not an unknown-datapoint error: %s", exc)
+                        aborted = True
+                        return
                     await probe(half)
                 except KermiConnectionError as exc:
                     _LOGGER.warning("Kermi: bisecting unconfirmed datapoints stopped: %s", exc)
@@ -741,10 +746,11 @@ class KermiClient:
         if data.get("StatusCode", 0) != 0:
             exc_data = data.get("ExceptionData")
             exc_data = exc_data if isinstance(exc_data, dict) else {}
-            error_code = exc_data.get("ErrorCode") if isinstance(exc_data.get("ErrorCode"), str) else None
+            raw_code = exc_data.get("ErrorCode")
+            error_code = None if raw_code is None else str(raw_code)  # a non-str code is present, just not ours
             detail = exc_data.get("Data")
             config_id = detail.get("ConfigId") if isinstance(detail, dict) else None
-            if error_code != "EX_LO_DATAPOINT_005" or not isinstance(config_id, str):
+            if error_code != _ERR_UNKNOWN_DATAPOINT or not isinstance(config_id, str):
                 config_id = None
             raise KermiReadError(
                 f"ReadValues failed: {data.get('DisplayText')} ({exc_data.get('ErrorCode')})",

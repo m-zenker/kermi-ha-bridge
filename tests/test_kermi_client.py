@@ -1906,6 +1906,33 @@ class TestRejectedConfigId:
         assert len(fake.sent) == 2
 
     @pytest.mark.asyncio
+    async def test_other_error_code_during_bisection_stops_without_marking(self):
+        keys = self.FOURTEEN[:6]
+        other = {"StatusCode": 1, "ExceptionData": {"ErrorCode": "EX_OTHER"}, "ResponseData": None}
+        # no ConfigId -> bisection; the first bisection request (left half, holds the bad key) answers EX_OTHER
+        client, fake, _ = await self._setup(keys, [keys[0]], name_limit=0, overrides={1: other})
+
+        await client.read_sensors()
+
+        assert client._bad_until == {}
+        assert len(fake.sent) == 3  # confirmed, whole extra batch, left half; nothing after the EX_OTHER answer
+
+    @pytest.mark.asyncio
+    async def test_non_string_error_code_counts_as_other_error(self):
+        non_str = {"StatusCode": 1, "ExceptionData": {"ErrorCode": 5, "Data": {"ConfigId": _DP["scop"]}}}
+        with pytest.raises(KermiReadError) as ei:
+            KermiClient._check_read_status(non_str)
+        assert ei.value.error_code == "5" and ei.value.config_id is None
+
+        keys = self.FOURTEEN[:6]
+        client, fake, _ = await self._setup(keys, [keys[0]], overrides={0: non_str})
+
+        await client.read_sensors()
+
+        assert client._bad_until == {}
+        assert len(fake.sent) == 2  # no isolation, no bisection
+
+    @pytest.mark.asyncio
     async def test_network_error_mid_isolation_keeps_found_bad(self):
         keys = self.FOURTEEN[:6]
         client, fake, _ = await self._setup(keys, [keys[0], keys[3]])
