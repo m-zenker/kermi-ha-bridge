@@ -106,6 +106,11 @@ def _find_error_guid(raw, raw_str=None):
     """Return the first failing GUID from an error response, or None."""
     if raw_str is None:
         raw_str = json.dumps(raw)
+    exc_data = raw.get("ExceptionData")
+    data = exc_data.get("Data") if isinstance(exc_data, dict) else None
+    cfg_id = data.get("ConfigId") if isinstance(data, dict) else None
+    if isinstance(cfg_id, str) and cfg_id.lower() in _REVERSE_DP:
+        return cfg_id.lower()
     for field in ("ConfigId", "DatapointConfigId", "FailingConfigId"):
         val = raw.get(field)
         if isinstance(val, str) and val in _REVERSE_DP:
@@ -120,6 +125,28 @@ def _find_error_guid(raw, raw_str=None):
         if guid in raw_str:
             return guid
     return None
+
+
+def _read_dropping_unknown(post, device_id, guids):
+    """ReadValues for ``guids``; drop each GUID the device rejects by name and retry.
+
+    Returns (last_response, dropped_guids_in_order). Stops when the read is accepted,
+    when the rejection names no GUID still in the list, or when the list is empty.
+    """
+    remaining = list(guids)
+    dropped = []
+    raw = {}
+    while remaining:
+        payload = {"DatapointValues": [{"DatapointConfigId": g, "DeviceId": device_id} for g in remaining]}
+        raw = post("Datapoint/ReadValues", payload)
+        if raw.get("StatusCode", 0) == 0:
+            break
+        bad = _find_error_guid(raw)
+        if bad is None or bad not in remaining:
+            break
+        remaining.remove(bad)
+        dropped.append(bad)
+    return raw, dropped
 
 
 def _make_opener():
@@ -193,8 +220,11 @@ def main(host, password):
         dtype = device.get("DeviceType", "?")
         print(f"\n--- {name}  (DeviceType={dtype})  id={device_id} ---")
         try:
-            payload = {"DatapointValues": [{"DatapointConfigId": guid, "DeviceId": device_id} for guid in _DP.values()]}
-            raw = _post(opener, base, "Datapoint/ReadValues", payload)
+            raw, dropped = _read_dropping_unknown(
+                lambda ep, p: _post(opener, base, ep, p), device_id, list(_DP.values())
+            )
+            for guid in dropped:
+                print(f"Dropped (not on this device): {_REVERSE_DP[guid]} ({guid})")
             items = raw.get("ResponseData") or []
             print(f"Top-level response keys : {list(raw.keys())}")
             print(f"ResponseData item count : {len(items)}")
