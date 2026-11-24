@@ -278,10 +278,17 @@ class TestSchemaParity:
         with pytest.raises(ConfigError, match="timeout_s"):
             load_config(_write(tmp_path, _kb(timeout_s=None)))
 
-    def test_circuits_tuple_returned_as_list(self, tmp_path):
-        p = tmp_path / "c.yaml"
-        p.write_text("kermi_bridge:\n  host: h\n  password: p\n  circuits: [HK, MK1]\n", encoding="utf-8")
-        assert load_config(p)["kermi_bridge"]["circuits"] == ["HK", "MK1"]
+    def test_circuits_tuple_returned_as_list(self, tmp_path, monkeypatch):
+        parsed = {"kermi_bridge": {"host": "h", "password": "p", "circuits": ("HK", "MK1")}}
+        monkeypatch.setattr("kermi_bridge.config_loader.yaml.safe_load", lambda _text: parsed)
+        circuits = load_config(_write(tmp_path, MINIMAL_CONFIG))["kermi_bridge"]["circuits"]
+        assert isinstance(circuits, list)
+        assert circuits == ["HK", "MK1"]
+
+    @pytest.mark.parametrize("bad", [[["MK1"]], [1], [None]])
+    def test_non_string_circuit_item_rejected(self, tmp_path, bad):
+        with pytest.raises(ConfigError, match="kermi_bridge → circuits"):
+            load_config(_write(tmp_path, _kb(circuits=bad)))
 
     def test_default_circuits_is_fresh_list(self, tmp_path):
         a = load_config(_write(tmp_path, MINIMAL_CONFIG))["kermi_bridge"]["circuits"]
@@ -318,6 +325,9 @@ class TestSchemaParity:
             load_config(_write(tmp_path, {"kermi_bridge": {"password": "x"}}))
         assert str(ei.value).startswith("Configuration error at 'kermi_bridge → host'")
 
-    def test_input_not_mutated_defaults_applied(self, tmp_path):
+    def test_input_not_mutated_defaults_applied(self, tmp_path, monkeypatch):
+        parsed = {"kermi_bridge": {"host": "h", "password": "p"}}
+        monkeypatch.setattr("kermi_bridge.config_loader.yaml.safe_load", lambda _text: parsed)
         kb = load_config(_write(tmp_path, MINIMAL_CONFIG))["kermi_bridge"]
         assert kb["readback_delay_s"] == 2.0 and kb["circuits"] == ["MK1", "MK2"]
+        assert parsed == {"kermi_bridge": {"host": "h", "password": "p"}}

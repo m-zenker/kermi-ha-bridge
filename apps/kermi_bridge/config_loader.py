@@ -67,7 +67,7 @@ def _validate_bridge(bridge: Any) -> dict[str, Any]:
     if not circuits:
         raise _fail((_ROOT_KEY, "circuits"), "circuits must not be empty")
     for c in circuits:
-        if c not in _VALID_CIRCUITS:
+        if not isinstance(c, str) or c not in _VALID_CIRCUITS:
             raise _fail((_ROOT_KEY, "circuits"), f"Invalid circuit '{c}'. Valid: {sorted(_VALID_CIRCUITS)}")
     out["circuits"] = list(circuits)
 
