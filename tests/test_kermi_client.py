@@ -2767,6 +2767,84 @@ class TestRubinProMappings:
         assert [k for k in kept if getattr(sensors, k) is None] == []
         assert all(getattr(sensors, k) is None for k in lost)
 
+    async def _streak_client(self, failing: set[str], mode: str):
+        """Client whose listed batches ('probation'/'unconfirmed') fail on every poll while ``state['on']``."""
+        client = self._client(DEVICES_RUBIN_PRO)
+        await client.connect()
+        probation = [k for k in _READ_DATAPOINTS if k in client._probation]
+        plain = [k for k in _READ_DATAPOINTS if k in client._unconfirmed - client._probation and k in client._dp]
+        lost = {client._dp[probation[0]] if b == "probation" else client._dp[plain[0]] for b in failing}
+        inner = _ReadFake(bad=lost)
+        state = {"on": True}
+
+        async def fake(endpoint: str, payload: dict) -> dict:
+            guids = [v["DatapointConfigId"] for v in payload["DatapointValues"]]
+            if state["on"] and mode == "conn" and any(g in lost for g in guids):
+                raise KermiConnectionError("HTTP 500")
+            resp = await inner(endpoint, payload) if state["on"] else await _ReadFake()(endpoint, payload)
+            if resp["StatusCode"] != 0:
+                resp["ExceptionData"] = {"ErrorCode": "EX_LO_SOMETHING_ELSE"}
+            return resp
+
+        client._post = fake
+        now = [1000.0]
+        client._clock = lambda: now[0]
+
+        async def poll() -> None:
+            await client.read_sensors()
+            now[0] += 60.0
+
+        return client, state, poll
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["errorcode", "conn"])
+    @pytest.mark.parametrize("failing", ["probation", "unconfirmed"])
+    async def test_failure_streak_is_per_batch(self, failing, mode, caplog):
+        caplog.set_level(logging.DEBUG)
+        _client, _state, poll = await self._streak_client({failing}, mode)
+        caplog.clear()
+        for _ in range(4):
+            await poll()
+        extra = [r for r in caplog.records if "unconfirmed datapoints" in r.getMessage()]
+        warnings = [r for r in extra if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert f"({failing})" in warnings[0].getMessage()
+        assert not [r for r in extra if r.levelno == logging.INFO]
+        assert len([r for r in extra if r.levelno == logging.DEBUG]) >= 3
+
+    @pytest.mark.asyncio
+    async def test_both_batches_failing_warn_once_each(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        _client, _state, poll = await self._streak_client({"probation", "unconfirmed"}, "errorcode")
+        caplog.clear()
+        for _ in range(4):
+            await poll()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 2
+        assert sum("(probation)" in m for m in warnings) == 1
+        assert sum("(unconfirmed)" in m for m in warnings) == 1
+
+    @pytest.mark.asyncio
+    async def test_batch_recovery_info_once(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        client, state, poll = await self._streak_client({"probation"}, "errorcode")
+        caplog.clear()
+        await poll()
+        await poll()
+        state["on"] = False
+        await poll()
+        await poll()
+        infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()]
+        assert len(infos) == 1
+        assert "(probation)" in infos[0]
+        assert client._extra_failing == set()
+        caplog.clear()
+        state["on"] = True
+        await poll()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "(probation)" in warnings[0]
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "dt95s",

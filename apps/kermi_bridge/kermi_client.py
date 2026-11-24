@@ -407,7 +407,9 @@ class KermiClient:
         self._bad_until: dict[str, float] = {}  # unconfirmed dp_key → clock deadline while the device rejects it
         self._main_ok_at: float | None = None  # clock time of the last successful ReadValues (any request)
         self._clock: Callable[[], float] = time.monotonic
-        self._extra_failing = False  # a failure streak of the extra request (network/HTTP/other rejection) logged once
+        # Extra requests ('probation'/'unconfirmed') currently in a failure streak (network/HTTP/other rejection);
+        # tracked per request so one request's success cannot end the other's streak and make the log flap.
+        self._extra_failing: set[str] = set()
         self._cap_warned = False  # the bisection-limit warning was already logged on this connection
         self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
         self._login_epoch = 0  # bumped after every successful re-login
@@ -442,7 +444,7 @@ class KermiClient:
         self._probation = set()
         self._bad_until = {}
         self._main_ok_at = None
-        self._extra_failing = False
+        self._extra_failing = set()
         self._cap_warned = False
         for device in devices:
             dtype = device.get("DeviceType", 0)
@@ -737,18 +739,24 @@ class KermiClient:
         extra = [k for k in present if k in self._unconfirmed and self._bad_until.get(k, 0.0) <= now]
         # Probation keys get their own request, so the known-bad unconfirmed keys (and their isolation budget) can
         # never blank a probation key that the device accepts.
-        for batch in ([k for k in extra if k in self._probation], [k for k in extra if k not in self._probation]):
+        batches = (
+            ("probation", [k for k in extra if k in self._probation]),
+            ("unconfirmed", [k for k in extra if k not in self._probation]),
+        )
+        for name, batch in batches:
             if batch:
-                items += await self._read_extra(batch, confirmed_ok=confirmed_ok)
+                items += await self._read_extra(batch, confirmed_ok=confirmed_ok, batch=name)
         return main, items
 
-    async def _read_extra(self, keys: list[str], *, confirmed_ok: bool) -> list[dict]:
+    async def _read_extra(self, keys: list[str], *, confirmed_ok: bool, batch: str) -> list[dict]:
         """Read unconfirmed keys; a rejection costs only these keys (never raises KermiReadError)."""
         try:
             data = await self._send_read(keys)
         except KermiReadError as exc:
             if exc.error_code is not None and exc.error_code != _ERR_UNKNOWN_DATAPOINT:
-                self._log_extra_failure("Kermi: read of unconfirmed datapoints rejected, not an unknown GUID: %s", exc)
+                self._log_extra_failure(
+                    "Kermi: read of unconfirmed datapoints (%s) rejected, not an unknown GUID: %s", exc, batch
+                )
                 return []
             if not self._session_known_good():
                 _LOGGER.debug("Kermi: unconfirmed read rejected without a recent confirmed success: %s", exc)
@@ -757,19 +765,19 @@ class KermiClient:
         except KermiConnectionError as exc:
             if not confirmed_ok:
                 raise
-            self._log_extra_failure("Kermi: read of unconfirmed datapoints failed: %s", exc)
+            self._log_extra_failure("Kermi: read of unconfirmed datapoints (%s) failed: %s", exc, batch)
             return []
-        if self._extra_failing:
-            _LOGGER.info("Kermi: reads of unconfirmed datapoints recovered")
-            self._extra_failing = False
+        if batch in self._extra_failing:
+            _LOGGER.info("Kermi: reads of unconfirmed datapoints (%s) recovered", batch)
+            self._extra_failing.discard(batch)
         for key in keys:
             self._bad_until.pop(key, None)
         return list(data.get("ResponseData") or [])
 
-    def _log_extra_failure(self, msg: str, exc: Exception) -> None:
-        """WARNING on the first failure of an extra-request streak, DEBUG while it lasts (INFO on recovery)."""
-        _LOGGER.log(logging.DEBUG if self._extra_failing else logging.WARNING, msg, exc)
-        self._extra_failing = True
+    def _log_extra_failure(self, msg: str, exc: Exception, batch: str) -> None:
+        """WARNING on the first failure of a request's streak, DEBUG while it lasts (INFO on its recovery)."""
+        _LOGGER.log(logging.DEBUG if batch in self._extra_failing else logging.WARNING, msg, batch, exc)
+        self._extra_failing.add(batch)
 
     async def _send_read(self, keys: list[str]) -> dict:
         """One ReadValues for ``keys``; raises KermiReadError on StatusCode != 0, else records session health."""
