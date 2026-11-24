@@ -64,6 +64,8 @@ git clone <repo-url>
 cp -r kermi-ha-bridge/apps/kermi_bridge <apps_dir>/
 ```
 
+No extra Python packages are needed beyond AppDaemon's bundled `aiohttp` and `pyyaml`.
+
 **Step 2 — Register the app**
 
 Add to `<apps_dir>/apps.yaml`:

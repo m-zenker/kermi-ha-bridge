@@ -1,4 +1,4 @@
-"""Load and validate kermi_bridge config.yaml using voluptuous."""
+"""Load and validate kermi_bridge config.yaml in pure Python (stdlib + pyyaml only; no voluptuous)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import voluptuous as vol
 import yaml
 
 _LOGGER = logging.getLogger(__name__)
@@ -18,44 +17,72 @@ class ConfigError(Exception):
     """Raised when the configuration file is invalid."""
 
 
-def _poll_interval(value: Any) -> int:
-    value = vol.Coerce(int)(value)
-    if value < 10:
-        raise vol.Invalid(f"poll_interval_s must be >= 10, got {value}")
-    return value
+_ROOT_KEY = "kermi_bridge"
+
+# key -> (default, minimum); all coerced with int()
+_INT_KEYS = {
+    "poll_interval_s": (30, 10),
+    "max_failures": (5, 1),
+    "timeout_s": (10, 1),
+}
 
 
-def _circuit_list(value: Any) -> list[str]:
-    if not isinstance(value, list | tuple):
-        raise vol.Invalid("circuits must be a list")
-    if not value:
-        raise vol.Invalid("circuits must not be empty")
-    for c in value:
+def _fail(path: tuple[str, ...], msg: str) -> ConfigError:
+    key_path = " → ".join(path) if path else "(root)"
+    return ConfigError(f"Configuration error at '{key_path}': {msg}")
+
+
+def _coerce(key: str, value: Any, typ: type) -> Any:
+    """Coerce like ``vol.Coerce``: ``int("30")`` -> 30, ``float("2.5")`` -> 2.5."""
+    try:
+        return typ(value)
+    except (TypeError, ValueError, OverflowError):
+        name = "an integer" if typ is int else "a number"
+        raise _fail((_ROOT_KEY, key), f"{key} must be {name}, got {value!r}") from None
+
+
+def _validate_bridge(bridge: Any) -> dict[str, Any]:
+    if not isinstance(bridge, dict):
+        raise _fail((_ROOT_KEY,), "expected a dictionary")
+
+    out = dict(bridge)  # extra keys are allowed and preserved
+
+    for key in ("host", "password"):
+        if key not in bridge:
+            raise _fail((_ROOT_KEY, key), "required key not provided")
+        if not isinstance(bridge[key], str):
+            raise _fail((_ROOT_KEY, key), f"{key} must be a string")
+    if "device_id" in bridge and not isinstance(bridge["device_id"], str):
+        raise _fail((_ROOT_KEY, "device_id"), "device_id must be a string")
+
+    for key, (default, minimum) in _INT_KEYS.items():
+        value = _coerce(key, bridge.get(key, default), int)
+        if value < minimum:
+            raise _fail((_ROOT_KEY, key), f"{key} must be >= {minimum}, got {value}")
+        out[key] = value
+
+    circuits = bridge.get("circuits", ("MK1", "MK2"))
+    if not isinstance(circuits, list | tuple):
+        raise _fail((_ROOT_KEY, "circuits"), "circuits must be a list")
+    if not circuits:
+        raise _fail((_ROOT_KEY, "circuits"), "circuits must not be empty")
+    for c in circuits:
         if c not in _VALID_CIRCUITS:
-            raise vol.Invalid(f"Invalid circuit '{c}'. Valid: {sorted(_VALID_CIRCUITS)}")
-    return list(value)
+            raise _fail((_ROOT_KEY, "circuits"), f"Invalid circuit '{c}'. Valid: {sorted(_VALID_CIRCUITS)}")
+    out["circuits"] = list(circuits)
+
+    delay = _coerce("readback_delay_s", bridge.get("readback_delay_s", 2.0), float)
+    if not 1 <= delay <= 60:  # also rejects NaN
+        raise _fail((_ROOT_KEY, "readback_delay_s"), f"readback_delay_s must be between 1 and 60, got {delay}")
+    out["readback_delay_s"] = delay
+
+    return out
 
 
-_KERMI_BRIDGE_SCHEMA = vol.Schema(
-    {
-        vol.Required("host"): str,
-        vol.Required("password"): str,
-        vol.Optional("device_id"): str,
-        vol.Optional("poll_interval_s", default=30): _poll_interval,
-        vol.Optional("max_failures", default=5): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Optional("timeout_s", default=10): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Optional("circuits", default=("MK1", "MK2")): _circuit_list,
-        vol.Optional("readback_delay_s", default=2.0): vol.All(vol.Coerce(float), vol.Range(min=1, max=60)),
-    },
-    extra=vol.ALLOW_EXTRA,
-)
-
-_CONFIG_SCHEMA = vol.Schema(
-    {
-        vol.Required("kermi_bridge"): _KERMI_BRIDGE_SCHEMA,
-    },
-    extra=vol.ALLOW_EXTRA,
-)
+def _validate(raw: dict[str, Any]) -> dict[str, Any]:
+    if _ROOT_KEY not in raw:
+        raise _fail((_ROOT_KEY,), "required key not provided")
+    return {**raw, _ROOT_KEY: _validate_bridge(raw[_ROOT_KEY])}  # extra top-level keys preserved
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -83,11 +110,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ConfigError(f"{path} must be a YAML mapping, got {type(raw).__name__}")
 
-    try:
-        config = _CONFIG_SCHEMA(raw)
-    except vol.Invalid as exc:
-        key_path = " → ".join(str(p) for p in exc.path) if exc.path else "(root)"
-        raise ConfigError(f"Configuration error at '{key_path}': {exc.msg}") from exc
+    config = _validate(raw)
 
     _LOGGER.debug("KermiBridge configuration loaded from %s", path)
     return config
