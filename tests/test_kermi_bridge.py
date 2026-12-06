@@ -1125,12 +1125,13 @@ class TestGlobalAlarmAndFanPowerMqtt:
         assert attr_calls
         assert _json.loads(attr_calls[-1]["payload"])["alarm_number"] == 7
 
-    def test_poll_publishes_global_alarm_unavailable_when_none(self, mqtt_bridge, mock_client):
+    def test_poll_publishes_global_alarm_unknown_when_none(self, mqtt_bridge, mock_client):
         mock_client.read_sensors.return_value = _make_sensors(global_alarm=None)
         mqtt_bridge.call_service_calls.clear()
         asyncio.run(mqtt_bridge._poll({}))
         state_calls = [c for c in mqtt_bridge.call_service_calls if "kermi_global_alarm/state" in c.get("topic", "")]
-        assert state_calls and state_calls[-1]["payload"] == "unavailable"
+        # binary sensor: "None" is HA's MQTT literal for unknown; "unavailable" matches neither ON nor OFF
+        assert state_calls and state_calls[-1]["payload"] == "None"
 
 
 # ── Write readback wiring (Plan 3 Task 3) ─────────────────────────────────────
@@ -1425,6 +1426,30 @@ _CTRL = {"heating_curve_shift_mk1": 1, "heating_curve_shift_mk2": 0, "heating_cu
 def _state_payloads(b, uid):
     topic = f"homeassistant/energy_manager/kermi_bridge/sensor/{uid}/state"
     return [c["payload"] for c in b.call_service_calls if c.get("topic") == topic]
+
+
+class TestPollUnknownPayloads:
+    """End to end: discovery, then a poll with missing values — HA only accepts "None" (unknown) there."""
+
+    def test_missing_cop_publishes_none(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.return_value = _make_sensors(cop=None, cop_heating_live=None, cop_dhw_live=None)
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        for uid in ("kermi_cop", "kermi_cop_heating_live", "kermi_cop_dhw_live"):
+            assert _state_payloads(mqtt_bridge, uid) == ["None"], uid
+
+    def test_missing_binary_sensors_publish_none(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.return_value = _make_sensors(evu_status=None, global_alarm=None)
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        assert _state_payloads(mqtt_bridge, "kermi_evu_lock") == ["None"]
+        assert _state_payloads(mqtt_bridge, "kermi_global_alarm") == ["None"]
+
+    def test_text_sensor_keeps_unavailable(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.return_value = _make_sensors(is_defrosting=None)
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        assert _state_payloads(mqtt_bridge, "kermi_is_defrosting") == ["unavailable"]
 
 
 class TestPollControlTruth:

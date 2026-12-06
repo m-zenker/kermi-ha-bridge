@@ -16,6 +16,13 @@ import json
 import math
 from typing import Any
 
+# HA's MQTT sensor accepts only a number (numeric sensors: a unit, a state_class, or any device_class except
+# enum) or a datetime (date/timestamp) on these, and its binary_sensor only its on/off payloads — plus the
+# literal "None" for unknown on both. Plain text and enum sensors take any string ("None" would show as text).
+_TEXT_DEVICE_CLASSES = frozenset({"enum"})
+# Placeholders the bridge publishes for "no value"; on such an entity they go out as "None" (unknown).
+_UNKNOWN_PLACEHOLDERS = frozenset({"unavailable", "unknown", ""})
+
 
 class MQTTMixin:
     """Mixin that adds MQTT Discovery helpers to AppDaemon apps."""
@@ -29,6 +36,26 @@ class MQTTMixin:
         self._mqtt_prefix: str = str(args.get("mqtt_discovery_prefix", "homeassistant"))
         self._mqtt_slug: str = app_slug
         self._mqtt_device: dict = device
+
+    def _mqtt_nullable_sensor_set(self) -> set[str]:
+        """Uids whose discovery makes HA reject any non-numeric / non-on-off state ("None" = unknown).
+
+        Lazy: tests construct apps via `__new__` and may skip `_mqtt_setup`.
+        """
+        uids = getattr(self, "_mqtt_nullable_sensors", None)
+        if uids is None:
+            uids = self._mqtt_nullable_sensors = set()
+        return uids
+
+    def _mqtt_state_payload(self, uid: str, payload: str) -> str:
+        """Map a "no value" placeholder to "None" for numeric/datetime sensors and binary sensors.
+
+        HA rejects any other value there, logs an error and keeps the old state, so "unavailable"
+        would freeze the last reading instead of clearing it.
+        """
+        if payload in _UNKNOWN_PLACEHOLDERS and uid in self._mqtt_nullable_sensor_set():
+            return "None"
+        return payload
 
     # ── Topic helpers ──────────────────────────────────────────────────────────
 
@@ -78,6 +105,9 @@ class MQTTMixin:
         sc: str | None,
         json_attrs_topic: str | None = None,
     ) -> None:
+        # Recorded before the publish, so a failed discovery publish still leaves the uid known.
+        if unit or sc or (dc and dc not in _TEXT_DEVICE_CLASSES):
+            self._mqtt_nullable_sensor_set().add(uid)
         # Scope unique_id and object_id to device context to avoid collisions
         scoped_uid = f"{self._mqtt_device['identifiers'][0]}_{uid}"
         payload: dict = {
@@ -102,6 +132,7 @@ class MQTTMixin:
     def _mqtt_publish_binary_sensor_discovery(
         self, uid: str, name: str, icon: str, dc: str | None, json_attrs_topic: str | None = None
     ) -> None:
+        self._mqtt_nullable_sensor_set().add(uid)  # before the publish, see _mqtt_publish_sensor_discovery
         scoped_uid = f"{self._mqtt_device['identifiers'][0]}_{uid}"
         payload: dict = {
             "name": name,
@@ -204,11 +235,11 @@ class MQTTMixin:
                 val = 0.0
         except (TypeError, ValueError):
             val = value
-        self._mqtt_publish(self._state_topic(uid), str(val))
+        self._mqtt_publish(self._state_topic(uid), self._mqtt_state_payload(uid, str(val)))
 
     def _mqtt_set_sensor_raw(self, uid: str, value_str: str) -> None:
         """Publish a pre-formatted string state."""
-        self._mqtt_publish(self._state_topic(uid), value_str)
+        self._mqtt_publish(self._state_topic(uid), self._mqtt_state_payload(uid, value_str))
 
     def _mqtt_publish_sensor_attributes(self, uid: str, attrs: dict) -> None:
         self._mqtt_publish(self._attrs_topic(uid), json.dumps(attrs))
