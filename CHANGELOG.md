@@ -58,6 +58,12 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
   published as 0.0, which distorts energy statistics; an infinite curve shift ended the whole poll.
 - `binary_sensor.kermi_evu_lock` — no device class any more: Home Assistant showed "Unlocked" while the utility lock was
   active. It now shows On and Off; the state values are unchanged.
+- `kermi_bridge.py` — setting a value, changing it and setting it back within 5 s no longer loses the last command. Only a
+  true repeat of the last accepted value is dropped (the limit from 0.10 dropped any value seen in the last 5 s).
+  One-shot hot-water setpoints are written in the order they came.
+- `kermi_bridge.py` — service calls (legacy mode only): `set_heating_curve_shift` without `circuits` writes the configured
+  circuits, not always MK1 and MK2 (**behaviour change**: this includes HK if configured). `circuits` may be a single name;
+  anything that is not a name or a list of names is an error and nothing is written.
 
 ### Known limitations
 - x-change dynamic pro: writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet.

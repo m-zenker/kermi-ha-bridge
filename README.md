@@ -281,13 +281,13 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (no value on
 
 | Service | Key parameters | Notes |
 |---|---|---|
-| `kermi_bridge/set_energy_mode` | `mode` (ECO/NORMAL/COMFORT/CUSTOM), `circuits` (optional) | Primary control lever for heat pump optimiser |
+| `kermi_bridge/set_energy_mode` | `mode` (ECO/NORMAL/COMFORT/CUSTOM), `circuits` (optional: one name or a list; default: the configured `circuits`) | Primary control lever for heat pump optimiser |
 | `kermi_bridge/refresh` | — | Force an immediate poll |
 | `kermi_bridge/set_dhw_setpoint` | `temperature` (float, °C) | Sets DHW tank setpoint (0–85 °C) |
 | `kermi_bridge/trigger_dhw_oneshot` | — | Triggers a one-shot DHW heat cycle |
 | `kermi_bridge/set_dhw_oneshot_setpoint` | `temperature` (float, °C) | Sets the one-shot DHW target (0–85 °C). Legacy mode only (`mqtt_discovery: false`); in MQTT mode use `number.heizungskeller_em_kermi_bridge_kermi_dhw_one_shot_setpoint`. Does not start a cycle — use `trigger_dhw_oneshot`. Heat-pump-only ceiling (~54 °C) is a caller concern |
 | `kermi_bridge/set_quiet_mode` | `enabled` (bool) | Enables/disables compressor quiet mode |
-| `kermi_bridge/set_heating_curve_shift` | `shift` (int, K), `circuits` (optional) | Parallel-shifts the heating curve for the specified circuit(s) |
+| `kermi_bridge/set_heating_curve_shift` | `shift` (int, K), `circuits` (optional: one name or a list; default: the configured `circuits`) | Parallel-shifts the heating curve for the specified circuit(s) |
 
 **EnergyMode values:**
 
