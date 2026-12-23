@@ -411,6 +411,7 @@ class KermiClient:
         # tracked per request so one request's success cannot end the other's streak and make the log flap.
         self._extra_failing: set[str] = set()
         self._cap_warned = False  # the bisection-limit warning was already logged on this connection
+        self._connect_lock = asyncio.Lock()  # single-flight connect
         self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
         self._login_epoch = 0  # bumped after every successful re-login
 
@@ -434,6 +435,8 @@ class KermiClient:
             )
         await self._login()
         devices = await self._get("Device/GetAllDevices")
+        if not isinstance(devices, list):
+            raise KermiConnectionError(f"GetAllDevices returned no device list: {type(devices).__name__}")
 
         # Build DeviceType → first DeviceId map for all non-home-server devices.
         self._dp = dict(_DP)
@@ -1154,16 +1157,30 @@ class KermiClient:
     # ── Internal helpers ──────────────────────────────────────────────────────
 
     async def _ensure_connected(self) -> None:
-        if not self._connected:
-            await self.connect()
+        if self._connected:
+            return
+        # connect() resets the resolved GUIDs, so it must run once and never beside a session refresh.
+        async with self._connect_lock:
+            async with self._login_lock:
+                pass  # a re-login in flight restores the connection by itself
+            if not self._connected:
+                await self.connect()
+
+    @staticmethod
+    async def _json_object(resp: aiohttp.ClientResponse) -> dict:
+        """Decoded reply body; ValueError (like malformed JSON) if it is not a JSON object."""
+        body = await resp.json()
+        if not isinstance(body, dict):
+            raise ValueError(f"expected a JSON object, got {type(body).__name__}")
+        return body
 
     async def _login(self) -> None:
         url = f"{self._base}/Security/Login/{self._dest}"
         try:
             async with self._session.post(url, json={"Password": self._password}) as resp:
                 resp.raise_for_status()
-                body = await resp.json()
-        except (aiohttp.ClientError, TimeoutError) as exc:  # ClientTimeout(total) raises a bare TimeoutError
+                body = await self._json_object(resp)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:  # ClientTimeout(total): bare TimeoutError
             raise KermiConnectionError(f"Login request failed: {exc}") from exc
 
         if not body.get("isValid"):
@@ -1171,13 +1188,19 @@ class KermiClient:
 
     async def _get(self, endpoint: str) -> Any:
         url = f"{self._base}/{endpoint}/{self._dest}"
+        epoch = self._login_epoch
         try:
             async with self._session.get(url) as resp:
                 if resp.status == 401:
-                    raise KermiAuthError("Session expired (401)")
-                resp.raise_for_status()
-                body = await resp.json()
-        except (aiohttp.ClientError, TimeoutError) as exc:
+                    await self._relogin(epoch)
+                    # Retry once after re-auth.
+                    async with self._session.get(url) as retry:
+                        retry.raise_for_status()
+                        body = await self._json_object(retry)
+                else:
+                    resp.raise_for_status()
+                    body = await self._json_object(resp)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             raise KermiConnectionError(f"GET {endpoint} failed: {exc}") from exc
         return body.get("ResponseData", body)
 
@@ -1191,10 +1214,10 @@ class KermiClient:
                     # Retry once after re-auth.
                     async with self._session.post(url, json=payload) as retry:
                         retry.raise_for_status()
-                        return await retry.json()
+                        return await self._json_object(retry)
                 resp.raise_for_status()
-                return await resp.json()
-        except (aiohttp.ClientError, TimeoutError) as exc:
+                return await self._json_object(resp)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             raise KermiConnectionError(f"POST {endpoint} failed: {exc}") from exc
 
     async def _relogin(self, seen_epoch: int) -> None:
@@ -1202,9 +1225,10 @@ class KermiClient:
         async with self._login_lock:
             if self._login_epoch != seen_epoch:
                 return  # another request already re-authenticated while we waited for the lock
+            was_connected = self._connected  # False while connect() is still resolving GUIDs: it sets the flag itself
             self._connected = False
             await self._login()
-            self._connected = True
+            self._connected = was_connected
             self._login_epoch += 1
 
     def _parse_sensors(self, response: dict) -> KermiSensors:
@@ -1216,13 +1240,19 @@ class KermiClient:
             guid = self._dp.get(name)
             return by_config_id.get(guid) if guid else None
 
-        def _float(name: str) -> float | None:
+        def _convert(name: str, typ: Callable[[Any], Any]) -> Any:
             v = _get(name)
-            return float(v) if v is not None else None
+            try:
+                return typ(v) if v is not None else None
+            except (TypeError, ValueError, OverflowError):  # one bad value must not cost the whole poll
+                _LOGGER.debug("Kermi: unparseable value for %s: %r", name, v)
+                return None
+
+        def _float(name: str) -> float | None:
+            return _convert(name, float)
 
         def _int(name: str) -> int | None:
-            v = _get(name)
-            return int(v) if v is not None else None
+            return _convert(name, int)
 
         def _bool(name: str) -> bool | None:
             v = _get(name)
