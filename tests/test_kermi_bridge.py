@@ -622,7 +622,7 @@ class TestSetQuietMode:
 class TestSetHeatingCurveShift:
     def test_calls_client_default_circuits(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 2}))
-        mock_client.set_heating_curve_shift.assert_called_once_with(2, None)
+        mock_client.set_heating_curve_shift.assert_called_once_with(2, ["MK1", "MK2"])
 
     def test_calls_client_with_circuits(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": -1, "circuits": ["HK"]}))
@@ -937,7 +937,7 @@ class TestMqttCommandHandlers:
         mock_client.trigger_dhw_oneshot.assert_called_once()
 
     def test_heating_curve_shift_cmd(self, mqtt_bridge, mock_client):
-        asyncio.run(mqtt_bridge._do_set_heating_curve_shift(2, "mk1"))
+        asyncio.run(mqtt_bridge._do_set_heating_curve_shift(2, ["mk1"]))
         mock_client.set_heating_curve_shift.assert_called_once_with(2, ["MK1"])
 
     def test_heating_curve_shift_out_of_range(self, mqtt_bridge, mock_client):
@@ -1339,16 +1339,16 @@ class TestWritePathsVerified:
         calls = [c.args for c in mock_client.set_energy_mode.await_args_list]
         assert calls == [(EnergyMode.ECO, ["MK1", "MK2"]), (EnergyMode.ECO, ["MK2"])]
 
-    def test_curve_shift_accepts_a_single_circuit_string(self, bridge, mock_client):
+    def test_curve_shift_writes_one_circuit(self, bridge, mock_client):
         _DeviceState(mock_client)
-        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, "mk1"))
+        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, ["mk1"]))
         mock_client.set_heating_curve_shift.assert_awaited_once_with(2, ["MK1"])
         assert _records(bridge)["heating_curve_shift_mk1"]["state"] == "ok"
 
-    def test_curve_shift_default_circuits_pass_none_to_the_client(self, bridge, mock_client):
+    def test_curve_shift_default_circuits_are_the_configured_ones(self, bridge, mock_client):
         _DeviceState(mock_client)
-        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, None))
-        mock_client.set_heating_curve_shift.assert_awaited_once_with(2, None)
+        self._go(bridge, lambda: bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 2}))
+        mock_client.set_heating_curve_shift.assert_awaited_once_with(2, ["MK1", "MK2"])
         assert set(_records(bridge)) == {"heating_curve_shift_mk1", "heating_curve_shift_mk2"}
 
     def test_write_error_logs_the_old_message_and_records_failed(self, bridge, mock_client):
@@ -1734,3 +1734,126 @@ class TestQuietModeInput:
         mqtt_bridge._on_cmd_quiet_mode({"payload": "garbage"})
         assert scheduled == []
         assert any("[ERROR]" in m and "set_quiet_mode" in m for m in mqtt_bridge._log_output)
+
+
+# ── Repeated commands, circuits of service calls ──────────────────────────────
+
+
+class TestBackAndForth:
+    """A, B, A within the cooldown must end on A; only a true repeat is dropped."""
+
+    @pytest.fixture(autouse=True)
+    def capture_scheduled(self, monkeypatch):
+        self.scheduled = 0
+
+        def _schedule(coro, _loop):
+            self.scheduled += 1
+            coro.close()
+
+        monkeypatch.setattr("kermi_bridge.kermi_bridge.asyncio.run_coroutine_threadsafe", _schedule)
+
+    @pytest.mark.parametrize(
+        ("handler", "args", "a", "b"),
+        [
+            ("_on_cmd_energy_mode", ("mk1",), "COMFORT", "ECO"),
+            ("_on_cmd_wez_mode", (1,), "BOTH", "AUTO"),
+            ("_on_cmd_dhw_setpoint", (), "50", "45"),
+            ("_on_cmd_dhw_oneshot_setpoint", (), "52", "48"),
+            ("_on_cmd_quiet_mode", (), "ON", "OFF"),
+            ("_on_cmd_heating_curve_shift", ("MK1",), "2", "0"),
+        ],
+    )
+    def test_back_and_forth_ends_on_the_last_value(self, mqtt_bridge, handler, args, a, b):
+        for payload in (a, b, a, a):  # the fourth is a true repeat
+            getattr(mqtt_bridge, handler)(*args, {"payload": payload})
+        assert self.scheduled == 3
+
+    def test_same_number_written_differently_is_a_repeat(self, mqtt_bridge):
+        mqtt_bridge._on_cmd_dhw_setpoint({"payload": "52"})
+        mqtt_bridge._on_cmd_dhw_setpoint({"payload": "52.0"})
+        assert self.scheduled == 1
+
+    def test_circuits_do_not_share_the_limit(self, mqtt_bridge):
+        mqtt_bridge._on_cmd_heating_curve_shift("MK1", {"payload": "2"})
+        mqtt_bridge._on_cmd_heating_curve_shift("MK2", {"payload": "2"})
+        assert self.scheduled == 2
+
+
+class TestCommandOrder:
+    def test_back_and_forth_is_written_in_order(self, mqtt_bridge, mock_client):
+        """The first write hangs while the next two commands arrive: worst case for their order."""
+        written = []
+
+        async def _run():
+            loop = mqtt_bridge._loop = asyncio.get_running_loop()
+            release = asyncio.Event()
+
+            async def _write(mode, _circuits):
+                if not written:
+                    written.append(mode.name)
+                    await release.wait()
+                else:
+                    written.append(mode.name)
+
+            async def _read(_keys):
+                return {"energy_mode_mk1": int(EnergyMode[written[-1]]) if written else int(EnergyMode.NORMAL)}
+
+            mock_client.set_energy_mode.side_effect = _write
+            mock_client.read_values.side_effect = _read
+            mqtt_bridge._verifier._sleep = _instant_sleep
+            for payload in ("COMFORT", "ECO", "COMFORT"):
+                await loop.run_in_executor(None, mqtt_bridge._on_cmd_energy_mode, "mk1", {"payload": payload})
+            await asyncio.sleep(0.02)
+            assert written == ["COMFORT"]
+            release.set()
+            await asyncio.sleep(0.02)
+            await mqtt_bridge._verifier.wait_idle()
+
+        asyncio.run(_run())
+        assert written == ["COMFORT", "ECO", "COMFORT"]
+        record = _records(mqtt_bridge)["energy_mode_mk1"]
+        assert (record["expected"], record["state"]) == ("COMFORT", "ok")
+
+    def test_oneshot_setpoints_do_not_overlap(self, mqtt_bridge, mock_client):
+        finished = []
+
+        async def _write(temp):
+            await asyncio.sleep(0.02 if temp == 52.0 else 0)  # the first one is the slowest
+            finished.append(temp)
+
+        async def _run():
+            mock_client.set_dhw_oneshot_setpoint.side_effect = _write
+            await asyncio.gather(*(mqtt_bridge._do_set_dhw_oneshot_setpoint(t) for t in (52.0, 48.0, 50.0)))
+
+        asyncio.run(_run())
+        assert finished == [52.0, 48.0, 50.0]
+
+
+class TestServiceCircuits:
+    @staticmethod
+    def _mode(bridge, circuits):
+        asyncio.run(bridge._svc_set_energy_mode(None, None, None, {"mode": "ECO", "circuits": circuits}))
+
+    @staticmethod
+    def _shift(bridge, circuits):
+        asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 1, "circuits": circuits}))
+
+    def test_curve_shift_defaults_to_the_configured_circuits(self, bridge, mock_client):
+        bridge._circuits = ["MK1"]
+        asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 1}))
+        mock_client.set_heating_curve_shift.assert_called_once_with(1, ["MK1"])
+
+    @pytest.mark.parametrize("name", ["MK2", "mk2"])
+    def test_single_circuit_name(self, bridge, mock_client, name):
+        self._mode(bridge, name)
+        self._shift(bridge, name)
+        mock_client.set_energy_mode.assert_called_once_with(EnergyMode.ECO, ["MK2"])
+        mock_client.set_heating_curve_shift.assert_called_once_with(1, ["MK2"])
+
+    @pytest.mark.parametrize("circuits", ["", [], [1, "MK1"], 5, "MK9"])
+    def test_bad_circuits_are_refused(self, bridge, mock_client, circuits):
+        self._mode(bridge, circuits)
+        self._shift(bridge, circuits)
+        mock_client.set_energy_mode.assert_not_called()
+        mock_client.set_heating_curve_shift.assert_not_called()
+        assert sum("[ERROR]" in m for m in bridge._log_output) == 2
