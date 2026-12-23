@@ -22,6 +22,7 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - The DHW one-shot is not verified.
 
 ### Fixed
+- `diagnose_kermi.py` — sections 4 and 5 no longer stop at a datapoint without a well-known name, display name or sort order.
 - `mqtt_mixin.py` — a missing value on a numeric sensor (unit or state class, e.g. `kermi_cop`, `kermi_cop_heating_live`,
   `kermi_cop_dhw_live`, temperatures, power) or on a binary sensor (`kermi_evu_lock`, `kermi_global_alarm`) is now
   published as `None`, which HA shows as `unknown`. Before, the bridge sent `unavailable`, which HA rejected with a

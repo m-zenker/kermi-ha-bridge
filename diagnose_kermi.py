@@ -316,8 +316,8 @@ def main(host, password):
                     cfg = item.get("DatapointConfig") or {}
                     val_obj = item.get("DatapointValue") or {}
                     guid = item.get("DatapointConfigId") or cfg.get("DatapointConfigId") or "?"
-                    wkn = cfg.get("WellKnownName", "")
-                    display = cfg.get("DisplayName", "")
+                    wkn = cfg.get("WellKnownName") or ""
+                    display = cfg.get("DisplayName") or ""
                     unit = cfg.get("Unit") or ""
                     raw_val = val_obj.get("Value") if "Value" in val_obj else val_obj.get("NumericValue", "?")
                     value_str = f"{raw_val} {unit}".strip() if unit else str(raw_val)
@@ -397,13 +397,13 @@ def main(host, password):
             if not configs:
                 print("  (no configs returned)")
                 continue
-            configs_sorted = sorted(configs, key=lambda c: c.get("Sort", 0))
+            configs_sorted = sorted(configs, key=lambda c: c.get("Sort") or 0)
             print(f"  {'GUID':<36}  {'WellKnownName':<36}  {'DisplayName':<30}  Unit  Bridge")
             print(f"  {'-' * 36}  {'-' * 36}  {'-' * 30}  ----  ------")
             for cfg in configs_sorted:
                 guid = cfg.get("DatapointConfigId", "?")
-                wkn = cfg.get("WellKnownName", "")
-                display = cfg.get("DisplayName", "")
+                wkn = cfg.get("WellKnownName") or ""
+                display = cfg.get("DisplayName") or ""
                 unit = cfg.get("Unit") or ""
                 if guid in _REVERSE_DP:
                     bridge_tag = f"<- bridge: {_REVERSE_DP[guid]}"
