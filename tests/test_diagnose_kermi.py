@@ -71,3 +71,48 @@ def test_all_bad_stops_when_empty():
     assert len(calls) == len(guids)
     assert all(c["DatapointValues"] for c in calls)
     assert dropped == guids
+
+
+def _run_main(monkeypatch, capsys, configs=(), favorites=()):
+    """main() against a fake x-center; returns the printed report."""
+
+    def post(_opener, _base, endpoint, _payload, timeout=10):
+        return {
+            "Security/Login": {"isValid": True},
+            "Datapoint/ReadValues": {"StatusCode": 0, "ResponseData": []},
+            "Favorite/GetFavorites": {"ResponseData": list(favorites)},
+            "Datapoint/GetConfigsByDeviceType": {"ResponseData": list(configs)},
+        }[endpoint]
+
+    monkeypatch.setattr(diagnose, "_post", post)
+    monkeypatch.setattr(diagnose, "_get", lambda *_a: [{"DeviceId": DEVICE_ID, "DeviceType": 2, "Name": "hp"}])
+    diagnose.main("host", "pw")
+    return capsys.readouterr().out
+
+
+def test_catalogue_lists_entries_with_null_fields(monkeypatch, capsys):
+    configs = [
+        {"DatapointConfigId": "guid-null", "WellKnownName": None, "DisplayName": None, "Unit": None, "Sort": None},
+        {"DatapointConfigId": "guid-last", "WellKnownName": "HP_X", "DisplayName": "X", "Sort": 5},
+    ]
+    out = _run_main(monkeypatch, capsys, configs=configs)
+    section = out.split("5. DATAPOINT CATALOGUE")[1]
+    assert "guid-null" in section
+    assert "guid-last" in section
+    assert "Not available on this firmware" not in section
+
+
+def test_favorites_list_entries_with_null_names(monkeypatch, capsys):
+    favorites = [
+        {
+            "$type": "FavoriteDatapoint",
+            "DatapointConfigId": "guid-fav",
+            "DeviceId": DEVICE_ID,
+            "DatapointConfig": {"WellKnownName": None, "DisplayName": None},
+            "DatapointValue": {"Value": 1},
+        }
+    ]
+    out = _run_main(monkeypatch, capsys, favorites=favorites)
+    section = out.split("4. DATAPOINT DISCOVERY")[1].split("5. DATAPOINT CATALOGUE")[0]
+    assert "guid-fav" in section
+    assert "Not available on this firmware" not in section
