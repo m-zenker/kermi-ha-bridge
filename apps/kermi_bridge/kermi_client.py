@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1256,7 +1257,8 @@ class KermiClient:
 
         def _get(name: str) -> Any:
             guid = self._dp.get(name)
-            return by_config_id.get(guid) if guid else None
+            value = by_config_id.get(guid) if guid else None
+            return None if isinstance(value, float) and not math.isfinite(value) else value  # NaN is no reading
 
         def _convert(name: str, typ: Callable[[Any], Any]) -> Any:
             v = _get(name)
@@ -1267,7 +1269,8 @@ class KermiClient:
                 return None
 
         def _float(name: str) -> float | None:
-            return _convert(name, float)
+            v = _convert(name, float)
+            return v if v is not None and math.isfinite(v) else None  # also the text "NaN"
 
         def _int(name: str) -> int | None:
             return _convert(name, int)

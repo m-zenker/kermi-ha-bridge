@@ -172,6 +172,20 @@ class TestFileErrors:
         with pytest.raises(ConfigError, match="parse"):
             load_config(p)
 
+    def test_yaml_error_does_not_show_the_password(self, tmp_path):
+        p = tmp_path / "bad.yaml"
+        p.write_text('kermi_bridge:\n  password: "s3cret-word\n  host: h\n', encoding="utf-8")
+        with pytest.raises(ConfigError, match="line 2") as err:
+            load_config(p)
+        assert "s3cret" not in str(err.value)
+        assert err.value.__cause__ is None and err.value.__suppress_context__
+
+    def test_yaml_error_without_a_position(self, tmp_path):
+        p = tmp_path / "bad.yaml"
+        p.write_text("kermi_bridge:\n  host: \x07\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match="YAML syntax error$"):
+            load_config(p)
+
     def test_non_mapping_yaml(self, tmp_path):
         p = tmp_path / "list.yaml"
         p.write_text("- item1\n- item2\n", encoding="utf-8")

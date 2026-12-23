@@ -53,6 +53,11 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
   Overwritten files are saved to `temp/`, only changed files are uploaded and each is read back, `apps.yaml` with `!secret`
   no longer stops the script, and a new entry points to the folder the script writes to. If ha-energy-manager is installed,
   nothing is uploaded (exit 3) or restarted (exit 4) during a legionella cycle.
+- `config_loader.py` — a YAML syntax error in `config.yaml` logs only its position. Before, the text could include the password.
+- `kermi_client.py`, `mqtt_mixin.py` — a value that is not a number (NaN, infinity) counts as missing. Before, it was
+  published as 0.0, which distorts energy statistics; an infinite curve shift ended the whole poll.
+- `binary_sensor.kermi_evu_lock` — no device class any more: Home Assistant showed "Unlocked" while the utility lock was
+  active. It now shows On and Off; the state values are unchanged.
 
 ### Known limitations
 - x-change dynamic pro: writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet.

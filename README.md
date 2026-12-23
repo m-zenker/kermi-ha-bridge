@@ -228,7 +228,7 @@ Every control write is read back from the x-center after `kermi_bridge.readback_
 
 ### Missing values
 
-When the heat pump does not deliver a value, numeric sensors (anything with a unit or state class, e.g.
+When the heat pump does not deliver a value, or delivers an invalid number, numeric sensors (anything with a unit or state class, e.g.
 temperatures, power, COP) and binary sensors (EVU lock, global alarm) show `unknown`. Text sensors (HP state,
 WEZ status, defrosting, bridge status) show `unavailable`. HA rejects any non-numeric text on a numeric sensor
 and would otherwise keep showing the last reading.

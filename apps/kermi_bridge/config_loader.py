@@ -105,7 +105,13 @@ def load_config(path: str | Path) -> dict[str, Any]:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
-        raise ConfigError(f"Failed to parse {path}: {exc}") from exc
+        # Position only, and no chained error: the YAML text quotes the file, which holds the password.
+        end = getattr(exc, "problem_mark", None)
+        start = getattr(exc, "context_mark", None) or end
+        where = f" at line {start.line + 1}, column {start.column + 1}" if start else ""
+        if end and end.line != start.line:
+            where += f" (noticed at line {end.line + 1})"
+        raise ConfigError(f"Failed to parse {path}: YAML syntax error{where}") from None
 
     if not isinstance(raw, dict):
         raise ConfigError(f"{path} must be a YAML mapping, got {type(raw).__name__}")

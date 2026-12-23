@@ -3293,3 +3293,15 @@ class TestConnectFailures:
         with pytest.raises(KermiConnectionError):
             await waiting
         client.connect.assert_not_awaited()
+
+
+class TestNonFiniteValues:
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_value_is_none(self, value):
+        """A 0.0 or "nan" on an energy counter would distort the energy statistics."""
+        client = KermiClient("192.168.1.121", "pw")
+        keys = ("lifetime_electricity_kwh", "hp_state", "evu_status", "hot_water_temp")
+        items = [{"DatapointConfigId": _DP[k], "Value": value} for k in keys[:3]]
+        items.append({"DatapointConfigId": _DP["hot_water_temp"], "Value": 48.5})
+        sensors = client._parse_sensors({"ResponseData": items})
+        assert [getattr(sensors, k) for k in keys] == [None, None, None, 48.5]
