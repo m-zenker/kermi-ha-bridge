@@ -48,6 +48,12 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - `diagnose_kermi.py` no longer fails as a whole on a device that rejects one of its hardcoded GUIDs: it drops the rejected GUIDs (printing `Dropped (not on this device): <name> (<guid>)`) and retries the read.
 - x-change dynamic pro with two or more DeviceType 95 power modules: heating-side DeviceType 95 datapoints (buffer temperature, heating setpoint, MK1 flow temperature and setpoint, WEZ 2 status) are now read from the heating power module (WizardAnswer `PowermoduleFunctionType` 1) instead of the first module, which can be the DHW one. This happens only when exactly one heating module is identified, and only for DeviceType 95 datapoints. Otherwise (missing WizardAnswer, or more than one heating module) nothing is re-routed, MK1 flow temperature/setpoint and WEZ 2 status stay `unavailable` rather than being read from a possibly wrong module, and an INFO line says `cannot identify a single heating power module`. Likewise WEZ 1 status stays `unavailable` when the DHW module (`PowermoduleFunctionType` 2) cannot be identified. Writable controls are never re-routed.
 
+- `scripts/deploy.py` — an existing `config.yaml` is never changed; before, every run replaced it and dropped settings such as
+  `device_id`. The `KERMI_*` variables are needed only for a first install, where `KERMI_CIRCUITS` no longer defaults to MK1.
+  Overwritten files are saved to `temp/`, only changed files are uploaded and each is read back, `apps.yaml` with `!secret`
+  no longer stops the script, and a new entry points to the folder the script writes to. If ha-energy-manager is installed,
+  nothing is uploaded (exit 3) or restarted (exit 4) during a legionella cycle.
+
 ### Known limitations
 - x-change dynamic pro: writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet.
 
