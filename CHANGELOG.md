@@ -29,6 +29,7 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - `kermi_client.py` — one value the bridge cannot parse now costs only its own sensor instead of the whole poll.
 - `kermi_client.py` — concurrent calls connect only once, and a call during a re-login waits for it. Before, a second full
   connect could reset the resolved datapoint GUIDs while another request was using them.
+  Calls that wait for a connect share its failure, and none of them reconnects after the app was stopped.
 - `mqtt_mixin.py` — a missing value on a numeric sensor (unit or state class, e.g. `kermi_cop`, `kermi_cop_heating_live`,
   `kermi_cop_dhw_live`, temperatures, power) or on a binary sensor (`kermi_evu_lock`, `kermi_global_alarm`) is now
   published as `None`, which HA shows as `unknown`. Before, the bridge sent `unavailable`, which HA rejected with a

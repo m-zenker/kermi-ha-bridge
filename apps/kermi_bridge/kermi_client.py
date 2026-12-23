@@ -412,6 +412,10 @@ class KermiClient:
         self._extra_failing: set[str] = set()
         self._cap_warned = False  # the bisection-limit warning was already logged on this connection
         self._connect_lock = asyncio.Lock()  # single-flight connect
+        self._connect_unfinished = False  # connect() started and has not resolved the GUIDs (yet)
+        self._connect_failures = 0
+        self._connect_error: KermiError | None = None  # of the last failed connect
+        self._closed = False
         self._login_lock = asyncio.Lock()  # single-flight re-login (spec §4.3 item 6)
         self._login_epoch = 0  # bumped after every successful re-login
 
@@ -428,6 +432,8 @@ class KermiClient:
 
     async def connect(self) -> None:
         """Open an aiohttp session, authenticate, discover devices, and resolve GUIDs."""
+        self._closed = False
+        self._connect_unfinished = True
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=self._timeout,
@@ -469,11 +475,13 @@ class KermiClient:
                 raise KermiConnectionError("No heat pump device found via GetAllDevices")
 
         await self._resolve_guids(devices)
+        self._connect_unfinished = False
         self._connected = True
         _LOGGER.debug("Kermi: connected to %s, device_id=%s", self._base, self._device_id)
 
     async def close(self) -> None:
         """Logout and close the HTTP session."""
+        self._closed = True
         if self._session and not self._session.closed:
             try:
                 await self._post("Security/Logout", {})
@@ -1160,11 +1168,22 @@ class KermiClient:
         if self._connected:
             return
         # connect() resets the resolved GUIDs, so it must run once and never beside a session refresh.
+        failures = self._connect_failures
         async with self._connect_lock:
             async with self._login_lock:
                 pass  # a re-login in flight restores the connection by itself
-            if not self._connected:
+            if self._connected:
+                return
+            if self._closed:
+                raise KermiConnectionError("client is closed")
+            if self._connect_error is not None and self._connect_failures != failures:
+                raise type(self._connect_error)(str(self._connect_error))  # the attempt we waited for failed
+            try:
                 await self.connect()
+            except KermiError as exc:
+                self._connect_failures += 1
+                self._connect_error = exc
+                raise
 
     @staticmethod
     async def _json_object(resp: aiohttp.ClientResponse) -> dict:
@@ -1225,10 +1244,9 @@ class KermiClient:
         async with self._login_lock:
             if self._login_epoch != seen_epoch:
                 return  # another request already re-authenticated while we waited for the lock
-            was_connected = self._connected  # False while connect() is still resolving GUIDs: it sets the flag itself
             self._connected = False
             await self._login()
-            self._connected = was_connected
+            self._connected = not self._connect_unfinished  # connect() sets the flag itself once the GUIDs are resolved
             self._login_epoch += 1
 
     def _parse_sensors(self, response: dict) -> KermiSensors:
