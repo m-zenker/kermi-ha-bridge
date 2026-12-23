@@ -233,6 +233,10 @@ temperatures, power, COP) and binary sensors (EVU lock, global alarm) show `unkn
 WEZ status, defrosting, bridge status) show `unavailable`. HA rejects any non-numeric text on a numeric sensor
 and would otherwise keep showing the last reading.
 
+The same happens to all sensors when the heat pump cannot be read: after `max_failures` failed polls in a row, or at once
+when the login is rejected. Controls (energy modes, WEZ modes, setpoints, curve shift, quiet mode) keep their last value.
+`sensor.kermi_bridge_status` stays available and shows the reason.
+
 Sensors available on **all firmware**:
 
 | Entity | Description |
@@ -305,7 +309,7 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (no value on
 | Event | Meaning |
 |---|---|
 | `kermi_bridge_connection_error` | Consecutive failures reached `max_failures`; polling continues |
-| `kermi_bridge_auth_error` | Authentication permanently failed; polling stopped |
+| `kermi_bridge_auth_error` | Login rejected (once per streak); the bridge tries again after 5 min, then every 30 min |
 
 ---
 
@@ -314,7 +318,7 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (no value on
 | Symptom | Likely cause |
 |---|---|
 | `No module named 'kermi_bridge'` in AppDaemon log | Files are in the wrong directory or named with hyphens. Check the `Import paths:` line in the log to find the expected app dir, then verify `kermi_bridge/` (underscored) exists directly inside it. |
-| `sensor.kermi_bridge_status` = `auth_error` | Wrong password or x-center blocked the session — check unit sticker |
+| `sensor.kermi_bridge_status` = `auth_error` | Wrong password or x-center blocked the session — check unit sticker. Retried after 5 min, then every 30 min; a manual refresh tries at once |
 | `sensor.kermi_bridge_status` = `unavailable` | Host unreachable; check IP and `nc -zv <ip> 80` |
 | All sensors `unknown` / `unavailable` after poll | Device ID mismatch; try omitting `device_id` to force auto-discovery |
 | Log info `N datapoint(s) not confirmed by the device catalogue, read separately (DeviceType 0 is not consulted): …` | Informational. The device does not list those datapoints (DeviceType 0 is not consulted), so the bridge reads them in a second request that cannot affect the other sensors. This costs one extra request per poll. |

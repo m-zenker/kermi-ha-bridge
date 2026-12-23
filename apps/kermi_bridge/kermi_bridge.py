@@ -43,6 +43,10 @@ _WEZ_MODE_NAMES = {e.name: e for e in WezMode}
 _DHW_MAX_C = 60.0
 
 
+# Pause after a rejected login: short once (the x-center may just be starting), then long.
+_AUTH_RETRY_FIRST_S = 300.0
+_AUTH_RETRY_S = 1800.0
+
 _BOOL_WORDS = {"on": True, "true": True, "yes": True, "off": False, "false": False, "no": False}
 
 
@@ -149,7 +153,7 @@ _ALL_SENSOR_ENTITIES = [
 ]
 
 # Static HA attributes for each published entity (device_class, state_class, etc.).
-# Used by both _publish_sensors() and _mark_all_unavailable() so attributes are
+# Used by both _publish_sensors() and _clear_sensor_values() so attributes are
 # preserved even when state transitions to "unavailable".
 _ENTITY_ATTRS: dict[str, dict] = {
     "sensor.kermi_outside_temp": {"device_class": "temperature", "unit_of_measurement": "°C"},
@@ -298,9 +302,12 @@ class KermiBridge(MQTTMixin, hass.Hass):
         self._max_failures: int = kb["max_failures"]
         self._circuits: list[str] = kb["circuits"]
         self._consecutive_failures: int = 0
-        self._polling_active: bool = True
         self._last_cmd: dict[str, tuple[Any, float]] = {}  # setting -> last accepted (value, time)
         self._oneshot_lock = asyncio.Lock()  # one-shot setpoints are written in the order they came
+        self._auth_failures: int = 0  # rejected logins since the last good poll
+        self._auth_retry_at: float | None = None  # monotonic; timer polls pause until then
+        self._poll_lock = asyncio.Lock()
+        self._stopping: bool = False
 
         self._loop = asyncio.get_running_loop()
         self._client = KermiClient(
@@ -353,8 +360,8 @@ class KermiBridge(MQTTMixin, hass.Hass):
         specs += [("number", "kermi_dhw_setpoint")]
         # Number: per-circuit heating curve shifts
         for circuit in self._circuits:
-            uid = f"kermi_heating_curve_shift_{circuit}"
-            specs += [("number", uid)]
+            for name in (circuit, circuit.lower()):  # both spellings were published
+                specs += [("number", f"kermi_heating_curve_shift_{name}")]
         # Switch: quiet mode
         specs += [("switch", "kermi_quiet_mode")]
         # Buttons
@@ -537,26 +544,46 @@ class KermiBridge(MQTTMixin, hass.Hass):
         self.register_service("kermi_bridge/refresh", self._svc_refresh)
 
     async def _poll(self, kwargs: dict) -> None:
-        if not self._polling_active:
+        """Timer entry: skipped while a poll runs and during the pause after a rejected login."""
+        if self._poll_lock.locked():
             return
+        if self._auth_retry_at is not None and time.monotonic() < self._auth_retry_at:
+            return
+        await self._poll_once()
 
+    async def _poll_once(self) -> None:
+        async with self._poll_lock:
+            if not self._stopping:
+                await self._read_and_publish()
+
+    async def _read_and_publish(self) -> None:
         t0 = self._verifier.now()  # values read from here on are stale for any key written after this instant
         try:
             sensors = await self._client.read_sensors()
         except KermiAuthError as exc:
-            self.log(f"KermiBridge auth error — stopping poll: {exc}", level="ERROR")
-            self._mark_all_unavailable()
+            if self._stopping:
+                return
+            self._auth_failures += 1
+            pause_s = _AUTH_RETRY_FIRST_S if self._auth_failures == 1 else _AUTH_RETRY_S
+            self._auth_retry_at = time.monotonic() + pause_s
+            self.log(f"KermiBridge auth error — next try in {pause_s / 60:.0f} min: {exc}", level="ERROR")
+            self._clear_sensor_values()
             self._set_bridge_status("auth_error")
-            self.fire_event("kermi_bridge_auth_error", message=str(exc))
-            self._polling_active = False
+            if self._auth_failures == 1:
+                self.fire_event("kermi_bridge_auth_error", message=str(exc))
             return
         except (KermiConnectionError, TimeoutError) as exc:
+            if self._stopping:
+                return
+            self._auth_retry_at = None
             self._consecutive_failures += 1
             self.log(
                 f"KermiBridge connection error #{self._consecutive_failures}: {exc}",
                 level="WARNING",
             )
             self._set_bridge_status("unavailable")
+            if self._consecutive_failures >= self._max_failures:
+                self._clear_sensor_values()
             if self._consecutive_failures == self._max_failures:
                 self.fire_event(
                     "kermi_bridge_connection_error",
@@ -565,8 +592,12 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 )
             return
 
-        self._consecutive_failures = 0
         control = await self._read_control()
+        if self._stopping:
+            return  # "online" after terminate()'s "offline" would hide that the app is gone
+        self._consecutive_failures = 0
+        self._auth_failures = 0
+        self._auth_retry_at = None
         self._publish_sensors(sensors, t0)
         self._publish_control(control, t0)
         self._check_drift(sensors, control, t0)
@@ -851,9 +882,14 @@ class KermiBridge(MQTTMixin, hass.Hass):
             else:
                 self.set_state(entity_id, state=mode.name, attributes={"mode_int": int(mode)})
 
-    def _mark_all_unavailable(self) -> None:
+    def _clear_sensor_values(self) -> None:
+        """The heat pump cannot be read: sensors show no value instead of the last one.
+
+        MQTT mode leaves the controls and the shared availability topic alone: commands must still arrive (and be
+        recorded as failed), and "offline" would also hide kermi_bridge_status."""
         if self._mqtt_enabled:
-            self._mqtt_publish_availability("offline")
+            for uid in [uid for uid, *_ in _SENSOR_DISCOVERY] + ["kermi_evu_lock", "kermi_global_alarm"]:
+                self._mqtt_set_sensor_raw(uid, "unavailable")
         else:
             for entity_id in _ALL_SENSOR_ENTITIES:
                 self.set_state(
@@ -1098,7 +1134,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
     def _on_cmd_refresh(self, data: dict) -> None:
         if not self._cmd_allowed("refresh", cooldown_s=10.0):
             return
-        asyncio.run_coroutine_threadsafe(self._poll({}), self._loop)
+        asyncio.run_coroutine_threadsafe(self._poll_once(), self._loop)
 
     # ── Legacy service handlers ────────────────────────────────────────────────
 
@@ -1206,9 +1242,10 @@ class KermiBridge(MQTTMixin, hass.Hass):
         await self._do_set_wez_mode(int(wez), mode)
 
     async def _svc_refresh(self, namespace, domain, service, kwargs) -> None:
-        await self._poll({})
+        await self._poll_once()
 
     async def terminate(self) -> None:
+        self._stopping = True
         if getattr(self, "_mqtt_enabled", False):
             self._mqtt_publish_availability("offline")
         if hasattr(self, "_verifier"):

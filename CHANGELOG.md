@@ -64,6 +64,14 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - `kermi_bridge.py` — service calls (legacy mode only): `set_heating_curve_shift` without `circuits` writes the configured
   circuits, not always MK1 and MK2 (**behaviour change**: this includes HK if configured). `circuits` may be a single name;
   anything that is not a name or a list of names is an error and nothing is written.
+- `kermi_bridge.py` — when the heat pump cannot be read, the sensors now show no value instead of the last reading: after
+  `max_failures` failed polls, or at once when the login is rejected. Controls keep their value. **Behaviour change:** energy
+  managers see `unknown` during an outage; ha-energy-manager aborts a running legionella cycle after 30 min without a tank
+  reading and alerts (`legionella_revert_unconfirmed`) if its reset cannot be confirmed.
+- `kermi_bridge.py` — a rejected login no longer stops polling until AppDaemon restarts: next try after 5 min, then every
+  30 min, or at once with a refresh. `kermi_bridge_status` stays available, so `auth_error` is visible in MQTT mode.
+- `kermi_bridge.py` — polls no longer overlap, nothing is published after the app stopped, and the cleanup of old curve-shift
+  topics also covers the lower-case names.
 
 ### Known limitations
 - x-change dynamic pro: writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet.
