@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -3085,3 +3086,210 @@ class TestAltGuidFallback:
         assert ALT_TEMP_SPREAD in fake.sent[1]  # probation: read in the separate batch
         assert ALT_TEMP_SPREAD not in fake.sent[0]
         assert [r for r in caplog.records if "2 by GUID fallback" in r.getMessage()]
+
+
+# ── Robustness: malformed replies and concurrent (re)connects ──────────────────
+
+
+def _bad_json_response(exc: Exception) -> MagicMock:
+    cm = _mock_response({})
+    cm.__aenter__.return_value.json = AsyncMock(side_effect=exc)
+    return cm
+
+
+class TestMalformedReplies:
+    """A reply that cannot be used is a KermiConnectionError, so the poll reports it instead of dying silently."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["post", "get", "login"])
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            lambda: _bad_json_response(json.JSONDecodeError("Expecting value", "", 0)),
+            lambda: _mock_response(None),
+            lambda: _mock_response(["not", "an", "object"]),
+        ],
+        ids=["bad-json", "empty", "list"],
+    )
+    async def test_unusable_body_is_a_connection_error(self, method, reply):
+        client = _client_with_session(_FakeSession(post=[reply()], get=[reply()]))
+        with pytest.raises(KermiConnectionError):
+            if method == "post":
+                await client._post("Endpoint", {})
+            elif method == "get":
+                await client._get("Endpoint")
+            else:
+                await client._login()
+
+    @pytest.mark.asyncio
+    async def test_unusable_body_after_relogin_is_a_connection_error(self):
+        replies = [_mock_response({}, status=401), _mock_response(LOGIN_OK), _mock_response(None)]
+        client = _client_with_session(_FakeSession(post=replies))
+        with pytest.raises(KermiConnectionError):
+            await client._post("Endpoint", {})
+
+    @pytest.mark.asyncio
+    async def test_missing_device_list_is_a_connection_error(self):
+        session = _FakeSession(post=[_mock_response(LOGIN_OK)], get=[_mock_response({"ResponseData": None})])
+        client = _client_with_session(session)
+        with pytest.raises(KermiConnectionError):
+            await client.connect()
+
+    @pytest.mark.asyncio
+    async def test_close_closes_the_session_when_logout_returns_garbage(self):
+        session = _FakeSession(post=[_bad_json_response(json.JSONDecodeError("Expecting value", "", 0))])
+        client = _client_with_session(session)
+        await client.close()
+        assert session.closed is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["---", {}, float("inf")], ids=["text", "object", "inf"])
+    async def test_unparseable_value_costs_only_its_own_sensor(self, bad):
+        body = _make_read_response({"hp_state": bad, "hot_water_temp": 50.3, "energy_mode_mk1": 1})
+        client = _client_with_session(_FakeSession(post=[_mock_response(body)]), device_id=DEVICE_ID)
+        client._connected = True
+        sensors = await client.read_sensors()
+        assert sensors.hp_state is None
+        assert sensors.hot_water_temp == pytest.approx(50.3)
+        assert sensors.energy_mode_mk1 is EnergyMode.ECO
+
+
+class TestConcurrentConnect:
+    @pytest.mark.asyncio
+    async def test_concurrent_callers_connect_once(self):
+        client = _client_with_session(MagicMock(closed=False), device_id=DEVICE_ID)
+        calls = 0
+
+        async def _connect():
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0)
+            client._connected = True
+
+        client.connect = _connect
+        await asyncio.gather(client._ensure_connected(), client._ensure_connected())
+        assert calls == 1
+
+    @pytest.mark.asyncio
+    async def test_call_during_a_relogin_waits_instead_of_reconnecting(self):
+        """A full connect() resets the resolved GUIDs, so it must not run beside a session refresh."""
+        client = _client_with_session(MagicMock(closed=False), device_id=DEVICE_ID)
+        client._connected = True
+        client.connect = AsyncMock()
+
+        async def _slow_login():
+            await asyncio.sleep(0.01)
+
+        client._login = _slow_login
+        relogin = asyncio.create_task(client._relogin(0))
+        await asyncio.sleep(0)
+        assert client._connected is False
+        await asyncio.wait_for(client._ensure_connected(), timeout=1)
+        await relogin
+        client.connect.assert_not_awaited()
+        assert client._connected is True
+
+    @pytest.mark.asyncio
+    async def test_connect_runs_after_a_failed_relogin(self):
+        client = _client_with_session(MagicMock(closed=False), device_id=DEVICE_ID)
+        client._connected = True
+        client.connect = AsyncMock()
+
+        async def _failing_login():
+            await asyncio.sleep(0.01)
+            raise KermiConnectionError("down")
+
+        client._login = _failing_login
+        relogin = asyncio.create_task(client._relogin(0))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(client._ensure_connected(), timeout=1)
+        with pytest.raises(KermiConnectionError):
+            await relogin
+        client.connect.assert_awaited_once()
+
+
+class TestGetRelogin:
+    """Module docstring: all I/O methods re-authenticate automatically if the session has expired."""
+
+    @pytest.mark.asyncio
+    async def test_get_retries_once_after_a_401(self):
+        session = _FakeSession(
+            get=[_mock_response({}, status=401), _mock_response(DEVICES_RESPONSE)], post=[_mock_response(LOGIN_OK)]
+        )
+        client = _client_with_session(session)
+        assert await client._get("Device/GetAllDevices") == DEVICES_RESPONSE["ResponseData"]
+
+    @pytest.mark.asyncio
+    async def test_get_raises_auth_error_when_the_relogin_is_rejected(self):
+        session = _FakeSession(get=[_mock_response({}, status=401)], post=[_mock_response(LOGIN_FAIL)])
+        with pytest.raises(KermiAuthError):
+            await _client_with_session(session)._get("Device/GetAllDevices")
+
+    @pytest.mark.asyncio
+    async def test_relogin_during_connect_does_not_mark_it_finished(self):
+        """Other callers must keep waiting until connect() has resolved the GUIDs."""
+        client = _client_with_session(_FakeSession(post=[_mock_response(LOGIN_OK), _mock_response(LOGIN_OK)]))
+        seen = []
+
+        async def _get(endpoint):
+            await client._relogin(client._login_epoch)
+            seen.append(client._connected)
+            return DEVICES_RESPONSE["ResponseData"]
+
+        client._get = _get
+        client._resolve_guids = AsyncMock()
+        await client.connect()
+        assert seen == [False]
+        assert client._connected is True
+
+
+class TestConnectFailures:
+    @pytest.mark.asyncio
+    async def test_queued_relogin_restores_the_connection_after_a_failed_one(self):
+        client = _client_with_session(MagicMock(closed=False), device_id=DEVICE_ID)
+        client._connected = True
+        results = [KermiConnectionError("timeout"), None]
+
+        async def _login():
+            await asyncio.sleep(0)
+            if (exc := results.pop(0)) is not None:
+                raise exc
+
+        client._login = _login
+        first, second = await asyncio.gather(client._relogin(0), client._relogin(0), return_exceptions=True)
+        assert isinstance(first, KermiConnectionError)
+        assert second is None
+        assert client._connected is True
+
+    @pytest.mark.asyncio
+    async def test_waiting_callers_share_a_failed_connect(self):
+        """Otherwise each caller in the queue waits for its own timeout while the x-center is down."""
+        client = _client_with_session(MagicMock(closed=False), device_id=DEVICE_ID)
+        calls = 0
+
+        async def _connect():
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0)
+            raise KermiConnectionError("down")
+
+        client.connect = _connect
+        results = await asyncio.gather(*(client._ensure_connected() for _ in range(5)), return_exceptions=True)
+        assert [type(r) for r in results] == [KermiConnectionError] * 5
+        assert calls == 1
+        with pytest.raises(KermiConnectionError):
+            await client._ensure_connected()  # a later call tries again
+        assert calls == 2
+
+    @pytest.mark.asyncio
+    async def test_waiting_caller_does_not_reconnect_after_close(self):
+        client = _client_with_session(MagicMock(closed=True), device_id=DEVICE_ID)
+        client.connect = AsyncMock()
+        await client._connect_lock.acquire()
+        waiting = asyncio.create_task(client._ensure_connected())
+        await asyncio.sleep(0)
+        await client.close()
+        client._connect_lock.release()
+        with pytest.raises(KermiConnectionError):
+            await waiting
+        client.connect.assert_not_awaited()
