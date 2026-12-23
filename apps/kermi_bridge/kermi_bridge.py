@@ -42,6 +42,20 @@ _WEZ_MODE_NAMES = {e.name: e for e in WezMode}
 _DHW_MAX_C = 60.0
 
 
+_BOOL_WORDS = {"on": True, "true": True, "yes": True, "off": False, "false": False, "no": False}
+
+
+def _parse_bool(value: Any) -> bool | None:
+    """True/False for a bool, 0/1 or an on/off, true/false or yes/no text; None for anything else."""
+    word = str(value).strip().lower()
+    if word in _BOOL_WORDS:
+        return _BOOL_WORDS[word]
+    try:
+        return {1.0: True, 0.0: False}.get(float(word))
+    except ValueError:
+        return None
+
+
 def _norm_energy_mode(raw: Any) -> str:
     return EnergyMode(int(raw)).name
 
@@ -287,6 +301,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         )
         self._readback_delay_s: float = kb["readback_delay_s"]
         self._control_read_failed: bool = False
+        self._verify_failures: int = 0  # last published kermi_write_verify state
         self._verifier = AsyncWriteVerifier(
             publish=self._publish_verify,
             log=lambda message, level="INFO": self.log(message, level=level),
@@ -545,6 +560,9 @@ class KermiBridge(MQTTMixin, hass.Hass):
         self._publish_sensors(sensors, t0)
         self._publish_control(control, t0)
         self._check_drift(sensors, control, t0)
+        snapshot = self._verifier.snapshot()
+        if snapshot["failures_24h"] != self._verify_failures:  # a failure left the 24 h window
+            self._publish_verify(snapshot)
         self._set_bridge_status("ok")
 
     def _set_bridge_status(self, state: str) -> None:
@@ -858,6 +876,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         )
 
     def _publish_verify(self, snapshot: dict) -> None:
+        self._verify_failures = int(snapshot["failures_24h"])
         if not self._mqtt_enabled:
             return
         self._mqtt_set_sensor_raw("kermi_write_verify", str(int(snapshot["failures_24h"])))
@@ -1008,9 +1027,12 @@ class KermiBridge(MQTTMixin, hass.Hass):
 
     def _on_cmd_quiet_mode(self, data: dict) -> None:
         payload = str(data.get("payload", "")).upper()
+        enabled = _parse_bool(payload)
+        if enabled is None:
+            self.log(f"set_quiet_mode via MQTT: invalid payload '{payload}'", level="ERROR")
+            return
         if not self._cmd_allowed(f"quiet_mode:{payload}"):
             return
-        enabled = payload == "ON"
         asyncio.run_coroutine_threadsafe(self._do_set_quiet_mode(enabled), self._loop)
 
     async def _do_set_quiet_mode(self, enabled: bool) -> None:
@@ -1128,7 +1150,10 @@ class KermiBridge(MQTTMixin, hass.Hass):
             self.log(f"trigger_dhw_oneshot failed: {exc}", level="ERROR")
 
     async def _svc_set_quiet_mode(self, namespace, domain, service, kwargs) -> None:
-        enabled = bool(kwargs.get("enabled", True))
+        enabled = _parse_bool(kwargs.get("enabled", True))
+        if enabled is None:
+            self.log(f"set_quiet_mode: invalid enabled: {kwargs['enabled']!r}", level="ERROR")
+            return
         await self._do_set_quiet_mode(enabled)
 
     async def _svc_set_heating_curve_shift(self, namespace, domain, service, kwargs) -> None:

@@ -11,6 +11,7 @@ import asyncio
 import json as _json
 import sys
 import types
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -594,6 +595,16 @@ class TestSetQuietMode:
     def test_calls_client_false(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": False}))
         mock_client.set_quiet_mode.assert_called_once_with(False)
+
+    @pytest.mark.parametrize("value, expected", [(1.0, True), (0.0, False), (1, True), (0, False), ("1.0", True)])
+    def test_set_quiet_mode_accepts_numbers(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize("value, expected", [("yes", True), ("No", False)])
+    def test_set_quiet_mode_accepts_yes_and_no(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
 
     def test_defaults_enabled_true(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {}))
@@ -1669,3 +1680,57 @@ class TestCircuitNormalisation:
         asyncio.run(bridge._svc_set_heating_curve_shift("default", "kermi_bridge", "x", {"shift": 1, "circuits": []}))
         mock_client.set_heating_curve_shift.assert_not_awaited()
         assert any("[ERROR]" in msg and "empty" in msg for msg in bridge._log_output)
+
+
+# ── Local review 2026-12-23 ───────────────────────────────────────────────────
+
+
+class TestWriteVerifyWindow:
+    """README: `kermi_write_verify` state is the number of failures in the last 24 h."""
+
+    @staticmethod
+    def _states(bridge) -> list[str]:
+        return [
+            c["payload"]
+            for c in bridge.call_service_calls
+            if c["service"] == "mqtt/publish" and c["topic"].endswith("/kermi_write_verify/state")
+        ]
+
+    def test_poll_republishes_when_a_failure_leaves_the_window(self, mqtt_bridge):
+        now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+        mqtt_bridge._verifier._now = lambda: now
+        mqtt_bridge._verifier._account("quiet_mode", "failed", "no effect")
+        mqtt_bridge._verifier._emit()
+        assert self._states(mqtt_bridge)[-1] == "1"
+
+        now += timedelta(hours=25)
+        asyncio.run(mqtt_bridge._poll({}))
+        assert self._states(mqtt_bridge)[-1] == "0"
+
+    def test_poll_does_not_republish_an_unchanged_count(self, mqtt_bridge):
+        before = len(self._states(mqtt_bridge))
+        asyncio.run(mqtt_bridge._poll({}))
+        assert len(self._states(mqtt_bridge)) == before
+
+
+class TestQuietModeInput:
+    @pytest.mark.parametrize(
+        "value,expected",
+        [("off", False), ("false", False), ("0", False), (0, False), ("on", True), ("True", True), (1, True)],
+    )
+    def test_service_reads_text_values(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize("value", ["maybe", "", None, "unavailable"])
+    def test_service_rejects_other_values(self, bridge, mock_client, value):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_not_called()
+        assert any("[ERROR]" in m and "set_quiet_mode" in m for m in bridge._log_output)
+
+    def test_mqtt_rejects_an_unknown_payload(self, mqtt_bridge, monkeypatch):
+        scheduled = []
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", lambda coro, loop: (scheduled.append(1), coro.close()))
+        mqtt_bridge._on_cmd_quiet_mode({"payload": "garbage"})
+        assert scheduled == []
+        assert any("[ERROR]" in m and "set_quiet_mode" in m for m in mqtt_bridge._log_output)
