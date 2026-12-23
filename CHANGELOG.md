@@ -48,6 +48,15 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - `diagnose_kermi.py` no longer fails as a whole on a device that rejects one of its hardcoded GUIDs: it drops the rejected GUIDs (printing `Dropped (not on this device): <name> (<guid>)`) and retries the read.
 - x-change dynamic pro with two or more DeviceType 95 power modules: heating-side DeviceType 95 datapoints (buffer temperature, heating setpoint, MK1 flow temperature and setpoint, WEZ 2 status) are now read from the heating power module (WizardAnswer `PowermoduleFunctionType` 1) instead of the first module, which can be the DHW one. This happens only when exactly one heating module is identified, and only for DeviceType 95 datapoints. Otherwise (missing WizardAnswer, or more than one heating module) nothing is re-routed, MK1 flow temperature/setpoint and WEZ 2 status stay `unavailable` rather than being read from a possibly wrong module, and an INFO line says `cannot identify a single heating power module`. Likewise WEZ 1 status stays `unavailable` when the DHW module (`PowermoduleFunctionType` 2) cannot be identified. Writable controls are never re-routed.
 
+- `kermi_bridge.py` — when the heat pump cannot be read, the sensors now show no value instead of the last reading: after
+  `max_failures` failed polls, or at once when the login is rejected. Controls keep their value. **Behaviour change:** energy
+  managers see `unknown` during an outage; ha-energy-manager aborts a running legionella cycle after 30 min without a tank
+  reading and alerts (`legionella_revert_unconfirmed`) if its reset cannot be confirmed.
+- `kermi_bridge.py` — a rejected login no longer stops polling until AppDaemon restarts: next try after 5 min, then every
+  30 min, or at once with a refresh. `kermi_bridge_status` stays available, so `auth_error` is visible in MQTT mode.
+- `kermi_bridge.py` — polls no longer overlap, nothing is published after the app stopped, and the cleanup of old curve-shift
+  topics also covers the lower-case names.
+
 ### Known limitations
 - x-change dynamic pro: writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet.
 
