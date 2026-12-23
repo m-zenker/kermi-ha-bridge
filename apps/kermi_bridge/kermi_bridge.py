@@ -42,12 +42,18 @@ _WEZ_MODE_NAMES = {e.name: e for e in WezMode}
 _DHW_MAX_C = 60.0
 
 
-_BOOL_WORDS = {"on": True, "true": True, "1": True, "off": False, "false": False, "0": False}
+_BOOL_WORDS = {"on": True, "true": True, "yes": True, "off": False, "false": False, "no": False}
 
 
 def _parse_bool(value: Any) -> bool | None:
-    """True/False for a bool, 0/1 or an on/off/true/false text; None for anything else."""
-    return _BOOL_WORDS.get(str(value).strip().lower())
+    """True/False for a bool, 0/1 or an on/off, true/false or yes/no text; None for anything else."""
+    word = str(value).strip().lower()
+    if word in _BOOL_WORDS:
+        return _BOOL_WORDS[word]
+    try:
+        return {1.0: True, 0.0: False}.get(float(word))
+    except ValueError:
+        return None
 
 
 def _norm_energy_mode(raw: Any) -> str:

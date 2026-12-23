@@ -596,6 +596,16 @@ class TestSetQuietMode:
         asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": False}))
         mock_client.set_quiet_mode.assert_called_once_with(False)
 
+    @pytest.mark.parametrize("value, expected", [(1.0, True), (0.0, False), (1, True), (0, False), ("1.0", True)])
+    def test_set_quiet_mode_accepts_numbers(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize("value, expected", [("yes", True), ("No", False)])
+    def test_set_quiet_mode_accepts_yes_and_no(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
+
     def test_defaults_enabled_true(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {}))
         mock_client.set_quiet_mode.assert_called_once_with(True)
