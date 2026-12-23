@@ -3305,3 +3305,114 @@ class TestNonFiniteValues:
         items.append({"DatapointConfigId": _DP["hot_water_temp"], "Value": 48.5})
         sensors = client._parse_sensors({"ResponseData": items})
         assert [getattr(sensors, k) for k in keys] == [None, None, None, 48.5]
+
+
+class TestCatalogueRetry:
+    """A device type whose catalogue could not be read is asked again, without a reconnect."""
+
+    FAIL = "fail"
+    ERROR = {"StatusCode": 1, "ResponseData": None}
+    EMPTY = {"StatusCode": 0, "ResponseData": []}
+
+    async def _client(self, **answers):
+        """Rubin client; answers = {"dt97": ..., "dt95": ...}, changeable during the test."""
+        client = KermiClient("192.168.1.121", "pw")
+        self.now = 1000.0
+        self.calls = []
+        self.answers = {"dt97": CONFIGS_RUBIN_DT97, "dt95": CONFIGS_RUBIN_DT95, **answers}
+        client._clock = lambda: self.now
+        client._session = MagicMock(closed=False)
+        client._login = AsyncMock()
+
+        async def _get(endpoint):
+            self.calls.append(endpoint)
+            return DEVICES_RUBIN["ResponseData"]
+
+        async def _post(endpoint, payload):
+            if endpoint != "Datapoint/GetConfigsByDeviceType":
+                return {"StatusCode": 0, "ResponseData": []}
+            name = f"dt{payload['DeviceType']}"
+            self.calls.append(name)
+            if self.answers[name] == self.FAIL:
+                raise KermiConnectionError("timeout")
+            return self.answers[name]
+
+        client._get, client._post = _get, _post
+        await client.connect()
+        self.calls.clear()
+        return client
+
+    async def _poll_at(self, client, seconds):
+        self.now = 1000.0 + seconds
+        self.calls.clear()
+        await client.read_sensors_raw()
+        return self.calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", [FAIL, ERROR])
+    async def test_failed_catalogue_is_read_again_after_an_hour(self, answer):
+        client = await self._client(dt97=answer)
+        assert client._dp["cop"] == _DP["cop"]
+        self.answers["dt97"] = CONFIGS_RUBIN_DT97
+        assert await self._poll_at(client, 3599) == []
+        assert await self._poll_at(client, 3600) == ["dt97"]  # no login, no device list, no other type
+        assert client._dp["cop"] == "76b2a146-4cd6-477c-bf22-e420eeb51253"
+        assert client._device_for("cop") == DEVICE_ID_RUBIN
+        assert client._login.await_count == 1
+        assert await self._poll_at(client, 90000) == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_retry_changes_nothing_and_waits_longer(self):
+        client = await self._client(dt97=self.FAIL)
+        dp = client._dp
+        due = []
+        for hour in range(1, 60):
+            if await self._poll_at(client, hour * 3600):
+                due.append(hour)
+        assert due == [1, 3, 7, 15, 31, 55]  # doubling, at most a day apart
+        assert client._dp is dp and client._connected
+
+    @pytest.mark.asyncio
+    async def test_the_working_type_keeps_its_addresses(self):
+        client = await self._client(dt97=self.FAIL)
+        self.answers |= {"dt97": CONFIGS_RUBIN_DT97, "dt95": self.FAIL}
+        await self._poll_at(client, 3600)
+        assert client._dp["dhw_setpoint"] == "8f7dd1c6-8e9c-4699-8d6e-3f561d947df4"
+        assert client._device_for("dhw_setpoint") == DEVICE_ID_BUFFER
+
+    @pytest.mark.asyncio
+    async def test_empty_catalogue_is_not_retried(self):
+        client = await self._client(dt97=self.EMPTY)
+        assert await self._poll_at(client, 90000) == []
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_login_during_the_retry_is_no_error(self):
+        client = await self._client(dt97=self.FAIL)
+
+        async def _post(endpoint, _payload):
+            if endpoint == "Datapoint/GetConfigsByDeviceType":
+                raise KermiAuthError("rejected")
+            return {"StatusCode": 0, "ResponseData": []}
+
+        client._post = _post
+        await self._poll_at(client, 3600)
+        assert client._dp["cop"] == _DP["cop"]
+
+    @pytest.mark.asyncio
+    async def test_a_late_answer_is_dropped_after_a_reconnect_or_close(self):
+        for change in ("reconnect", "close"):
+            client = await self._client(dt97=self.FAIL)
+            inner = client._post
+
+            async def _post(endpoint, payload, client=client, inner=inner, change=change):
+                if endpoint == "Datapoint/GetConfigsByDeviceType":
+                    if change == "close":
+                        client._closed = True
+                    else:
+                        client._devices = list(client._devices)
+                return await inner(endpoint, payload)
+
+            client._post = _post
+            self.answers["dt97"] = CONFIGS_RUBIN_DT97
+            await self._poll_at(client, 3600)
+            assert client._dp["cop"] == _DP["cop"], change

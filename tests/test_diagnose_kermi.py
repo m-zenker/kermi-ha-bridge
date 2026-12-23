@@ -116,3 +116,43 @@ def test_favorites_list_entries_with_null_names(monkeypatch, capsys):
     section = out.split("4. DATAPOINT DISCOVERY")[1].split("5. DATAPOINT CATALOGUE")[0]
     assert "guid-fav" in section
     assert "Not available on this firmware" not in section
+
+
+def test_tables_match_the_client():
+    """The script is downloaded on its own, so it carries copies of the client's tables."""
+    from kermi_bridge import kermi_client as client
+
+    assert diagnose._DP == client._DP
+    assert diagnose._WKN_TO_DP == {wkn: key for key, wkns in client._DP_TO_WKN.items() for wkn in wkns}
+    assert diagnose._ALT_GUIDS == {guid: key for key, guids in client._DP_ALT_GUIDS.items() for guid in guids}
+
+
+def test_catalogue_shows_what_the_bridge_finds_by_name_or_alternative_address(monkeypatch, capsys):
+    alt_guid, alt_key = next(iter(diagnose._ALT_GUIDS.items()))
+    configs = [
+        {"DatapointConfigId": diagnose._DP["cop"].upper(), "WellKnownName": "HP_TotalCOP", "DisplayName": "a"},
+        {"DatapointConfigId": "guid-rubin", "WellKnownName": "Rubin_CurrentCOP", "DisplayName": "b"},
+        {"DatapointConfigId": alt_guid, "WellKnownName": None, "DisplayName": "c"},
+        {"DatapointConfigId": "guid-other", "WellKnownName": "HP_Other", "DisplayName": "d"},
+    ]
+    section = _run_main(monkeypatch, capsys, configs=configs).split("5. DATAPOINT CATALOGUE")[1]
+    rows = [line for line in section.splitlines() if "guid" in line or "-" * 4 in line or line.count("-") >= 4]
+    text = "\n".join(rows)
+    assert "<- bridge: cop\n" in text + "\n"
+    assert "<- bridge: cop (by name)" in text
+    assert f"<- bridge: {alt_key} (by alternative GUID)" in text
+    assert "bridge" not in next(r for r in rows if "guid-other" in r)
+
+
+def test_summary_finds_a_rubin_name_for_a_key_with_a_classic_name(monkeypatch, capsys):
+    favorites = [
+        {
+            "$type": "FavoriteDatapoint",
+            "DatapointConfigId": "guid-rubin-cop",
+            "DeviceId": DEVICE_ID,
+            "DatapointConfig": {"WellKnownName": "Rubin_CurrentCOP", "DisplayName": "COP"},
+            "DatapointValue": {"Value": 4},
+        }
+    ]
+    summary = _run_main(monkeypatch, capsys, favorites=favorites).split("BRIDGE COMPATIBILITY SUMMARY")[1]
+    assert "~ cop: " in summary

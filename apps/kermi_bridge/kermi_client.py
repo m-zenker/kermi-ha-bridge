@@ -261,6 +261,9 @@ _CONTROL_DATAPOINTS = [
 # surfaces as StatusCode != 0 cannot be mistaken for an unknown GUID.
 _UNCONFIRMED_BACKOFF_S = 3600.0
 _SESSION_OK_WINDOW_S = 600.0
+# A device type whose catalogue could not be read is asked again after an hour, then at doubling intervals up to a day.
+_RESOLVE_RETRY_S = 3600.0
+_RESOLVE_RETRY_MAX_S = 86400.0
 _MAX_BISECT_REQUESTS = 12  # cap on extra requests spent finding which rejected GUIDs are invalid
 _ERR_UNKNOWN_DATAPOINT = "EX_LO_DATAPOINT_005"  # ReadValues ErrorCode for a GUID the device does not know
 
@@ -411,6 +414,10 @@ class KermiClient:
         # Extra requests ('probation'/'unconfirmed') currently in a failure streak (network/HTTP/other rejection);
         # tracked per request so one request's success cannot end the other's streak and make the log flap.
         self._extra_failing: set[str] = set()
+        self._devices: list[dict] = []  # device list of the last connect
+        self._catalogues: dict[int, list] = {}  # DeviceType → datapoints; a type whose read failed is absent
+        self._resolve_retry_at: float | None = None  # clock deadline for asking the absent types again
+        self._resolve_retry_s = _RESOLVE_RETRY_S
         self._cap_warned = False  # the bisection-limit warning was already logged on this connection
         self._connect_lock = asyncio.Lock()  # single-flight connect
         self._connect_unfinished = False  # connect() started and has not resolved the GUIDs (yet)
@@ -446,13 +453,8 @@ class KermiClient:
             raise KermiConnectionError(f"GetAllDevices returned no device list: {type(devices).__name__}")
 
         # Build DeviceType → first DeviceId map for all non-home-server devices.
-        self._dp = dict(_DP)
-        self._dp_dtype = {}
+        self._reset_mapping()
         self._dtype_device = {}
-        self._dp_device = {}
-        self._unconfirmed = set()
-        self._probation = set()
-        self._bad_until = {}
         self._main_ok_at = None
         self._extra_failing = set()
         self._cap_warned = False
@@ -491,31 +493,81 @@ class KermiClient:
             await self._session.close()
         self._connected = False
 
-    async def _resolve_guids(self, devices: list[dict]) -> None:
-        """Patch self._dp with live GUIDs from GetConfigsByDeviceType.
+    def _reset_mapping(self) -> None:
+        """Back to the hardcoded GUIDs and the primary device for every datapoint."""
+        self._dp = dict(_DP)
+        self._dp_dtype = {}
+        self._dp_device = {}
+        self._unconfirmed = set()
+        self._probation = set()
+        self._bad_until = {}
 
-        Iterates every non-home-server DeviceType, fetches its datapoint catalogue,
-        builds a WKN→(GUID, DeviceType) map, then overwrites self._dp entries for any
+    async def _resolve_guids(self, devices: list[dict]) -> None:
+        """Read the datapoint catalogue of every non-home-server DeviceType and map it. Failures are non-fatal."""
+        self._devices = devices
+        self._catalogues = {}
+        self._resolve_retry_s = _RESOLVE_RETRY_S
+        try:
+            for dtype in self._device_types():
+                await self._read_catalogue(dtype, self._catalogues, logging.WARNING)
+        except Exception as exc:
+            _LOGGER.warning("Kermi: WKN GUID resolution failed (%s) — using hardcoded GUIDs", exc)
+        self._map_catalogues(devices)
+        missing = set(self._device_types()) - set(self._catalogues)
+        self._resolve_retry_at = self._clock() + self._resolve_retry_s if missing else None
+
+    def _device_types(self) -> list[int]:
+        return sorted({d.get("DeviceType", 0) for d in self._devices} - {0})
+
+    async def _read_catalogue(self, dtype: int, into: dict[int, list], level: int) -> None:
+        """Store the catalogue of one DeviceType in `into`; a failed read or error status stores nothing.
+
+        No list in a good answer counts as an empty catalogue: the type has none, asking again is pointless."""
+        try:
+            data = await self._post("Datapoint/GetConfigsByDeviceType", {"DeviceType": dtype})
+        except KermiError as exc:
+            _LOGGER.log(level, "Kermi: GetConfigsByDeviceType(%s) failed: %s", dtype, exc)
+            return
+        if data.get("StatusCode", 0) != 0:
+            _LOGGER.log(level, "Kermi: GetConfigsByDeviceType(%s) returned an error status", dtype)
+            return
+        configs = data.get("ResponseData")
+        into[dtype] = configs if isinstance(configs, list) else []
+
+    async def _retry_catalogues(self) -> None:
+        """Ask the device types without a catalogue again when due, and remap only if one of them answered.
+
+        No reconnect, and the types that answered before keep their catalogue: a retry never loses an address."""
+        if self._resolve_retry_at is None or self._clock() < self._resolve_retry_at:
+            return
+        self._resolve_retry_s = min(2 * self._resolve_retry_s, _RESOLVE_RETRY_MAX_S)
+        self._resolve_retry_at = self._clock() + self._resolve_retry_s  # before the await: no second retry beside it
+        devices = self._devices
+        found: dict[int, list] = {}
+        for dtype in set(self._device_types()) - set(self._catalogues):
+            await self._read_catalogue(dtype, found, logging.DEBUG)
+        if not found or self._closed or not self._connected or self._devices is not devices:
+            return  # nothing new, or the connection changed meanwhile
+        self._catalogues.update(found)
+        self._reset_mapping()  # no await until the new mapping is complete
+        self._map_catalogues(devices)
+        if not set(self._device_types()) - set(self._catalogues):
+            self._resolve_retry_at = None
+
+    def _map_catalogues(self, devices: list[dict]) -> None:
+        """Patch self._dp with live GUIDs from the catalogues read so far.
+
+        Builds a WKN→(GUID, DeviceType) map, then overwrites self._dp entries for any
         dp_key whose WKN candidate list has a match. Failures are non-fatal.
         """
         try:
-            dtypes = sorted({d.get("DeviceType", 0) for d in devices} - {0})
             wkn_to_guid: dict[str, str] = {}
             wkn_to_dtype: dict[str, int] = {}
             known_guids: dict[str, int] = {}  # every catalogue GUID (WKN or not) -> DeviceType; last wins
-            catalogue_healthy = True  # False if any DeviceType's catalogue is missing, errored or empty
+            # False if any DeviceType's catalogue is missing, errored or empty
+            catalogue_healthy = all(self._catalogues.get(dtype) for dtype in self._device_types())
 
-            for dtype in dtypes:
-                try:
-                    data = await self._post("Datapoint/GetConfigsByDeviceType", {"DeviceType": dtype})
-                except KermiError as exc:
-                    _LOGGER.warning("Kermi: GetConfigsByDeviceType(%s) failed: %s", dtype, exc)
-                    catalogue_healthy = False
-                    continue
-                configs = data.get("ResponseData")
-                if data.get("StatusCode", 0) != 0 or not isinstance(configs, list) or not configs:
-                    catalogue_healthy = False
-                    configs = configs if isinstance(configs, list) else []
+            for dtype, configs in sorted(self._catalogues.items()):
                 for cfg in configs:
                     if not isinstance(cfg, dict):
                         continue
@@ -691,6 +743,7 @@ class KermiClient:
         device rejects it, its items are simply absent here (see the WARNING in the log).
         """
         await self._ensure_connected()
+        await self._retry_catalogues()
         main, items = await self._read_items(_READ_DATAPOINTS)
         return {**main, "ResponseData": items}
 
