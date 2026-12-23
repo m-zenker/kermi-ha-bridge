@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import operator
 import time
 from collections.abc import Callable
@@ -56,6 +57,14 @@ def _parse_bool(value: Any) -> bool | None:
         return None
 
 
+def _finite(raw: Any) -> float:
+    """float(raw); ValueError for NaN and infinity, which are no reading."""
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"not a finite number: {raw!r}")
+    return value
+
+
 def _norm_energy_mode(raw: Any) -> str:
     return EnergyMode(int(raw)).name
 
@@ -74,7 +83,7 @@ _VERIFY_READ: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "heating_curve_shift_mk1": ("heating_curve_shift_mk1", lambda v: int(v)),
     "heating_curve_shift_mk2": ("heating_curve_shift_mk2", lambda v: int(v)),
     "heating_curve_shift_hk": ("heating_curve_shift_hk", lambda v: int(v)),
-    "dhw_setpoint": ("dhw_setpoint", lambda v: float(v)),
+    "dhw_setpoint": ("dhw_setpoint", _finite),
     "quiet_mode": ("quiet_mode", lambda v: bool(v)),
 }
 # Keys whose device truth comes from the separate control read (the other keys come from the main read).
@@ -176,7 +185,7 @@ _ENTITY_ATTRS: dict[str, dict] = {
     },
     "sensor.kermi_hp_state": {},
     "sensor.kermi_smart_grid_status": {},
-    "binary_sensor.kermi_evu_lock": {"device_class": "lock"},
+    "binary_sensor.kermi_evu_lock": {},
     "sensor.kermi_electricity_heating_kwh": {
         "device_class": "energy",
         "state_class": "total_increasing",
@@ -381,7 +390,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         )
 
         # Binary sensor
-        self._mqtt_publish_binary_sensor_discovery("kermi_evu_lock", "Kermi EVU Lock", "mdi:lock", "lock")
+        self._mqtt_publish_binary_sensor_discovery("kermi_evu_lock", "Kermi EVU Lock", "mdi:lock", None)
         self._mqtt_publish_binary_sensor_discovery(
             "kermi_global_alarm",
             "Kermi Global Alarm",
@@ -608,7 +617,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 continue
             try:
                 control[key] = norm(raw[dp_key])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
         return control
 
@@ -862,7 +871,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
             return None
         try:
             return norm(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _verify_item(self, key: str, requested: Any, expected: Any, **kwargs: Any) -> VerifyItem:

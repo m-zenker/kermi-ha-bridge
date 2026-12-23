@@ -93,3 +93,9 @@ class TestUnknownPlaceholder:
     def test_works_without_mqtt_setup(self):
         bare = _App.__new__(_App)
         assert bare._mqtt_nullable_sensor_set() == set()
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_number_is_unknown(self, app, value):
+        app._mqtt_publish_sensor_discovery("kermi_energy", "E", "kWh", "mdi:x", "energy", "total_increasing")
+        app._mqtt_set_sensor("kermi_energy", value)
+        assert app.payloads("kermi_energy") == ["None"]

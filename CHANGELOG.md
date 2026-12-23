@@ -48,6 +48,12 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 - `diagnose_kermi.py` no longer fails as a whole on a device that rejects one of its hardcoded GUIDs: it drops the rejected GUIDs (printing `Dropped (not on this device): <name> (<guid>)`) and retries the read.
 - x-change dynamic pro with two or more DeviceType 95 power modules: heating-side DeviceType 95 datapoints (buffer temperature, heating setpoint, MK1 flow temperature and setpoint, WEZ 2 status) are now read from the heating power module (WizardAnswer `PowermoduleFunctionType` 1) instead of the first module, which can be the DHW one. This happens only when exactly one heating module is identified, and only for DeviceType 95 datapoints. Otherwise (missing WizardAnswer, or more than one heating module) nothing is re-routed, MK1 flow temperature/setpoint and WEZ 2 status stay `unavailable` rather than being read from a possibly wrong module, and an INFO line says `cannot identify a single heating power module`. Likewise WEZ 1 status stays `unavailable` when the DHW module (`PowermoduleFunctionType` 2) cannot be identified. Writable controls are never re-routed.
 
+- `config_loader.py` — a YAML syntax error in `config.yaml` logs only its position. Before, the text could include the password.
+- `kermi_client.py`, `mqtt_mixin.py` — a value that is not a number (NaN, infinity) counts as missing. Before, it was
+  published as 0.0, which distorts energy statistics; an infinite curve shift ended the whole poll.
+- `binary_sensor.kermi_evu_lock` — no device class any more: Home Assistant showed "Unlocked" while the utility lock was
+  active. It now shows On and Off; the state values are unchanged.
+
 ### Known limitations
 - x-change dynamic pro: writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet.
 

@@ -1734,3 +1734,34 @@ class TestQuietModeInput:
         mqtt_bridge._on_cmd_quiet_mode({"payload": "garbage"})
         assert scheduled == []
         assert any("[ERROR]" in m and "set_quiet_mode" in m for m in mqtt_bridge._log_output)
+
+
+# ── Non-finite control values, EVU lock display ───────────────────────────────
+
+
+class TestNonFiniteControlValues:
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_they_are_not_published_and_do_not_cost_the_poll(self, mqtt_bridge, mock_client, value):
+        mock_client.read_control = AsyncMock(return_value={"dhw_setpoint": value, "heating_curve_shift_mk1": value})
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        for uid in ("kermi_dhw_setpoint", "kermi_heating_curve_shift_mk1"):
+            assert _state_payloads(mqtt_bridge, uid) == []
+        assert _state_payloads(mqtt_bridge, "kermi_hot_water_temp") == ["55.0"]
+        assert _state_payloads(mqtt_bridge, "kermi_bridge_status") == ["ok"]
+
+    @pytest.mark.parametrize("key", ["dhw_setpoint", "heating_curve_shift_mk1"])
+    def test_the_readback_treats_them_as_unreadable(self, mqtt_bridge, mock_client, key):
+        mock_client.read_values = AsyncMock(return_value={key: float("inf")})
+        assert asyncio.run(mqtt_bridge._read_canonical(key)) is None
+
+
+class TestEvuLockDisplay:
+    def test_evu_lock_has_no_device_class(self, mqtt_bridge, bridge, mock_client):
+        """Device class "lock" showed "Unlocked" while the utility lock was active."""
+        configs = [c for c in mqtt_bridge.call_service_calls if c["topic"].endswith("kermi_evu_lock/config")]
+        payload = _json.loads([c["payload"] for c in configs if c["payload"]][-1])
+        assert "device_class" not in payload
+        asyncio.run(bridge._poll({}))
+        calls = [c for c in bridge.set_state_calls if c["entity_id"] == "binary_sensor.kermi_evu_lock"]
+        assert calls[-1]["attributes"] == {}

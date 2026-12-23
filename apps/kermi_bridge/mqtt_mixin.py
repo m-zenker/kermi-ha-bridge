@@ -228,11 +228,11 @@ class MQTTMixin:
     # ── State publishers ────────────────────────────────────────────────────────
 
     def _mqtt_set_sensor(self, uid: str, value: Any) -> None:
-        """Publish a numeric sensor value, normalising NaN/Inf to 0.0."""
+        """Publish a numeric sensor value; NaN and infinity go out as unknown."""
         try:
             val = float(value)
             if math.isnan(val) or math.isinf(val):
-                val = 0.0
+                val = "unknown"
         except (TypeError, ValueError):
             val = value
         self._mqtt_publish(self._state_topic(uid), self._mqtt_state_payload(uid, str(val)))
