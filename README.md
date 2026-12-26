@@ -2,7 +2,7 @@
 
 *Local API bridge for the Kermi x-change heat pump — full Home Assistant control, no cloud, no Modbus.*
 
-![Version](https://img.shields.io/badge/version-v0.12.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-191%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
+![Version](https://img.shields.io/badge/version-v0.15.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-634%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
 
 AppDaemon app that bridges the **Kermi x-change dynamic** heat pump (x-center Interfacemodul) to Home Assistant via its local HTTP API. Publishes 20+ `sensor.kermi_*` entities and six control services — with no Modbus adapter, no cloud dependency, and no third-party middleware.
 
@@ -22,6 +22,7 @@ The bridge auto-detects firmware at startup via WellKnownName resolution and sel
 - [Installation](#installation)
   - [Manual installation (recommended)](#manual-installation-recommended)
   - [Via HACS (experimental)](#via-hacs-experimental)
+  - [Updating](#updating)
 - [Config reference](#config-reference)
 - [Verifying the installation](#verifying-the-installation)
 - [Firmware variants](#firmware-variants)
@@ -141,6 +142,10 @@ See [Config reference](#config-reference) for all options.
 
 Then verify: see [Verifying the installation](#verifying-the-installation).
 
+### Updating
+
+Replace all `*.py` files in `<apps_dir>/kermi_bridge/`, keep your `config.yaml`, and restart AppDaemon. Read "Upgrading" in the [changelog](CHANGELOG.md) first.
+
 ---
 
 ## Config reference
@@ -202,7 +207,7 @@ The bridge supports two Kermi firmware families. It detects which one is running
 
 **Rubin-only sensors** (see [Published entities](#published-entities)) report no value on classic firmware (`unknown`, or `unavailable` for text sensors, see [Missing values](#missing-values)) — this is expected. They become active only when the x-center identifies as Rubin/BufferSystem firmware.
 
-**x-change dynamic pro (Rubin with two power modules):** the bridge maps outside temperature, MK1 flow temperature and setpoint, WEZ 1/2 status (raw integer codes, not yet verified on this firmware), global alarm and temperature spread. When exactly one heating power module is identified (WizardAnswer `PowermoduleFunctionType` 1), heating-side DeviceType 95 values (buffer temperature, heating setpoint, MK1 flow temperature and setpoint, WEZ 2 status) are read from it; this applies to DeviceType 95 only. If the heating module cannot be identified, MK1 flow temperature/setpoint and WEZ 2 status stay without a value rather than being read from a possibly wrong module; WEZ 1 status does the same when the DHW module cannot be identified. Not available on this firmware: kWh counters, SCOP, average COP, EVU status, alarm number, fan power, MK2 flow temperature, quiet mode and PV available power (they stay without a value). Writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet. Re-mapped or re-routed datapoints (outside temperature only if its device changes) are read on probation in a request of their own until confirmed on real hardware, so datapoints the device does not know can never blank them.
+**x-change dynamic pro (Rubin with two power modules), experimental:** the bridge maps outside temperature, MK1 flow temperature and setpoint, WEZ 1/2 status (raw integer codes, not yet verified on this firmware), global alarm and temperature spread. When exactly one heating power module is identified (WizardAnswer `PowermoduleFunctionType` 1), heating-side DeviceType 95 values (buffer temperature, heating setpoint, MK1 flow temperature and setpoint, WEZ 2 status) are read from it; this applies to DeviceType 95 only. If the heating module cannot be identified, MK1 flow temperature/setpoint and WEZ 2 status stay without a value rather than being read from a possibly wrong module; WEZ 1 status does the same when the DHW module cannot be identified. Not available on this firmware: kWh counters, SCOP, average COP, EVU status, alarm number, fan power, MK2 flow temperature, quiet mode and PV available power (they stay without a value). Writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet. Re-mapped or re-routed datapoints (outside temperature only if its device changes) are read on probation in a request of their own until confirmed on real hardware, so datapoints the device does not know can never blank them.
 
 If GUID resolution fails at startup (e.g. the x-center is temporarily unreachable), the bridge falls back to the hardcoded classic GUIDs and logs a warning. It asks again for the missing part after an hour, then at growing intervals up to a day, without a restart.
 
@@ -328,7 +333,7 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (no value on
 | Log warning `read of unconfirmed datapoints (probation) rejected, not an unknown GUID: …` (or `(unconfirmed)`) | The device rejected the separate request for a reason other than an unknown datapoint. Only the datapoints read separately are skipped (logged once per streak and per request, i.e. probation and other unconfirmed datapoints separately; INFO `reads of unconfirmed datapoints (probation) recovered` on recovery); every other sensor is unaffected. |
 | Log info `N datapoint(s) on probation (new mapping), read separately: …` | Informational. Those datapoints were re-mapped or re-routed for your firmware (x-change dynamic pro), so they are read in a request of their own; if one is wrong only that sensor is lost, and unknown datapoints cannot affect them. This costs one more request per poll. |
 | Log info `cannot identify a single heating power module (N found among M)` | x-change dynamic pro with several power modules: the bridge could not tell which one is the heating module (WizardAnswer missing, or more than one heating module). Heating-side datapoints are not re-routed; MK1 flow temperature/setpoint and WEZ 2 status stay without a value rather than being read from a possibly wrong module. Open an issue with the `Device/GetAllDevices` output (`diagnose_kermi.py` section 2). |
-| Rubin-only sensors always `unavailable` | x-center is running classic firmware — this is expected; those sensors only exist on Rubin/x-change dynamic pro firmware |
+| Rubin-only sensors always `unknown` / `unavailable` | x-center is running classic firmware — this is expected; those sensors only exist on Rubin/x-change dynamic pro firmware |
 | Bridge not appearing in HA at all | AppDaemon log error — check `em_config_path` in `apps.yaml` is an absolute path and the file exists |
 | MQTT entities not appearing | `mqtt_discovery: true` is set but no MQTT broker is configured in AppDaemon — check AppDaemon's `appdaemon.yaml` for a `plugins.MQTT` block |
 

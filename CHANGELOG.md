@@ -7,6 +7,21 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 
 ## [Unreleased]
 
+## [0.15.0] — unreleased
+
+New installations work again without extra Python packages, a heat pump that does not know some datapoints no longer loses all its sensors, and every control write is checked on the device.
+
+### Upgrading
+
+Replace all `*.py` files in `apps/kermi_bridge/`, keep your `config.yaml`, and restart AppDaemon. No setting has to change. Check these if you use them in automations or dashboards:
+
+- **Outages are visible.** After `max_failures` failed polls, or at once when the login is rejected, all sensors go to `unknown` (text sensors to `unavailable`). Before, they kept the last reading. An automation that reads a temperature must handle this. Controls keep their value.
+- **EVU lock** (`binary_sensor.kermi_evu_lock`) shows On and Off instead of Locked and Unlocked. The state values `on` and `off` are the same.
+- **Legacy mode only** (`mqtt_discovery: false`): `set_heating_curve_shift` without `circuits` writes all circuits in your `config.yaml`, including HK. Before, it wrote MK1 and MK2.
+- **New sensor** `kermi_write_verify` (MQTT mode): the number of writes in the last 24 hours that had no effect.
+
+The mappings for the x-change dynamic pro are **experimental**: they are read-only, come from one device's datapoint list and have not been confirmed on hardware. Reports are welcome in issue #5.
+
 ### Added
 - Write readback: every control write (`energy_mode_mk1|mk2|hk`, `wez_mode_1|2`, `heating_curve_shift_mk1|mk2|hk`, `dhw_setpoint`, `quiet_mode`) is read back after `readback_delay_s`, retried once if it had no effect, and reported on the new `kermi_write_verify` sensor (state = failures in 24 h; attributes `schema`, `records`, `last_failure`). Record states: `pending`, `ok`, `ok_clamped` (DHW max 60 °C), `overridden`, `failed`, `unverifiable`. Verification runs in tracked background tasks after the awaited write; they are cancelled on `terminate()`, and a cancelled write records `unverifiable`.
 - `write_verifier.py` — async verifier with per-key generation, so a newer command never gets overwritten by an older retry; the repeat-check only coalesces when no newer command is mid-write.
@@ -80,9 +95,11 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 
 ### Known limitations
 - x-change dynamic pro: writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet.
+- x-change dynamic pro: `kermi_modulation_pct` may show a power in kW instead of a percentage; the unit is not confirmed.
+- The behaviour during an outage and after a rejected login is covered by tests but has not occurred on a real device yet.
 
 ### Tests
-- Full suite: 483 passed.
+- Full suite: 634 passed.
 
 ## [0.14.0] — 2026-10-02
 
