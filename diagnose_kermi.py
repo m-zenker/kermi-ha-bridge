@@ -27,8 +27,8 @@ import urllib.request
 
 _DESTINATION_ID = "00000000-0000-0000-0000-000000000000"
 
-# Datapoint GUIDs discovered by live inspection of the x-center JS source and API.
-# These are the GUIDs baked into kermi-ha-bridge v0.10.x.
+# Copies of the tables in apps/kermi_bridge/kermi_client.py: this script is downloaded on its own.
+# tests/test_diagnose_kermi.py fails when they differ.
 _DP = {
     "hp_state": "41258683-9b38-4065-80d2-34c9a7e6ec2c",
     "outside_temp": "777c1a8e-ec1c-4a15-9bcc-4ec5b8e0e4f4",
@@ -60,6 +60,10 @@ _DP = {
     "wp_flow_temp_lc": "6576ccc5-048a-482e-ac0d-ef4dc0de16c4",
     "cop_heating_live": "cd908274-744c-45db-8ad2-564a4f81b210",
     "cop_dhw_live": "5d8bd3ad-7bf4-41ff-8883-82f0d5bc3548",
+    "global_alarm": "df73b450-8665-446e-9119-82327b842b87",
+    "alarm_number": "87a7fe74-493d-42ec-9661-51a5b3622414",
+    "fan_power": "5f8144fc-bec7-46c3-b5f5-0fb6b1179c4e",
+    "dhw_oneshot_setpoint": "83049eb3-7f02-4032-98e4-7b39dfc9252d",
     "energy_mode_mk1": "6879e0cf-d7d2-4809-8a72-f82dec836f19",
     "energy_mode_mk2": "adeda139-96e1-47f6-b3bd-025bb0f40e28",
     "energy_mode_hk": "836b65fd-0cc7-4232-9b49-d87fdbf425ad",
@@ -73,32 +77,78 @@ _DP = {
 
 _REVERSE_DP = {v: k for k, v in _DP.items()}
 
+# WellKnownName -> datapoint; several firmware-specific names can lead to the same datapoint.
 _WKN_TO_DP = {
-    "LuftTemperatur": "outside_temp",
-    "Aussentemperatur": "outside_temp",
-    "VolWo_Temperature_Sensor_S1_Value": "outside_temp",
-    "Aussentemperatur_gemittelt": "outside_temp_avg",
-    # Rubin (x-change dynamic pro, DeviceType=97)
+    "HP_HeatpumpState": "hp_state",
     "Rubin_CombinedHeatpumpState": "hp_state",
-    "Rubin_CurrentCOP": "cop",
-    "Rubin_CurrentCOPHeating": "cop_heating_live",
-    "Rubin_CurrentCOPTwe": "cop_dhw_live",
-    "Rubin_PvIsActive": "smart_grid_status",
+    "VolWo_Temperature_Sensor_S1_Value": "outside_temp",
+    "Aussentemperatur": "outside_temp",
+    "LuftTemperatur": "outside_temp",
+    "Aussentemperatur_gemittelt": "outside_temp_avg",
+    "HP_AktuelleMotorleistungKW": "compressor_power_kw",
     "Rubin_CurrentPowerInverter": "compressor_power_kw",
-    "Rubin_SecondaryInletTemp": "wp_return_temp",
-    "Rubin_SecondaryOutletTemp": "wp_flow_temp_lc",
-    "Rubin_IsDefrosting": "is_defrosting",
+    "HP_HeatOutput": "heating_output_kw",
+    "Rubin_CurrentOutputCapacity": "heating_output_kw",
+    "HP_TotalCOP": "cop",
+    "Rubin_CurrentCOP": "cop",
+    "HP_HeatingWaterAverageCOP": "cop_heating_avg",
+    "HP_SCOPGesamt": "scop",
+    "HP_MK1IstTemp": "flow_temp_mk1",
+    "HeatingCircuit_TemperatureActualValue": "flow_temp_mk1",
+    "HP_MK2IstTemp": "flow_temp_mk2",
+    "HP_TWETempIst": "hot_water_temp",
+    "BufferSystem_TweTemperatureActual": "hot_water_temp",
+    "HP_IstTempHW": "buffer_temp",
+    "BufferSystem_HeatingTemperatureActual": "buffer_temp",
+    "HP_HeizwasserSollwertPanel": "heating_setpoint",
+    "BufferSystem_HeatingSetpoint": "heating_setpoint",
+    "HP_MK1SollTempPanel": "setpoint_mk1",
+    "HeatingCircuit_TemperatureSetpoint": "setpoint_mk1",
+    "HP_SmartGridStatus": "smart_grid_status",
+    "Rubin_PvIsActive": "smart_grid_status",
+    "HP_StrommengeGesamt": "lifetime_electricity_kwh",
+    "HP_WaermemengeGesamt": "lifetime_heat_kwh",
+    "HP_HeatingWaterElectricalEnergy": "electricity_heating_kwh",
+    "HP_HotWaterElectricalEnergy": "electricity_dhw_kwh",
+    "BufferSystem_BivalenceStateDetailTwe": "wez1_status",
+    "X_Hours_Complete_H01": "wez1_operating_hours",
+    "BufferSystem_BivalenceStateDetailHeating": "wez2_status",
+    "X_Hours_Complete_Heatersys": "wez2_operating_hours",
+    "HP_BivBWBivalenceControl": "wez1_betriebsart",
+    "HP_BivHZBivalenceControl": "wez2_betriebsart",
+    "HP_EinlasstempLadekreis": "wp_return_temp",
+    "Rubin_Link_B17_Ruecklauftemperatur_WP": "wp_return_temp",
+    "HP_AuslasstempLadekreis": "wp_flow_temp_lc",
+    "Rubin_Link_B16_Vorlauftemperatur_WP": "wp_flow_temp_lc",
+    "HP_HeatingWaterCOP": "cop_heating_live",
+    "Rubin_CurrentCOPHeating": "cop_heating_live",
+    "HP_HotWaterCOP": "cop_dhw_live",
+    "Rubin_CurrentCOPTwe": "cop_dhw_live",
+    "HP_TWESollEinmal": "dhw_oneshot_setpoint",
+    "BufferSystem_OneTimeTweSetpoint": "dhw_oneshot_setpoint",
+    "HP_EnergyModeHk1": "energy_mode_mk1",
+    "HP_EnergyModeHk2": "energy_mode_mk2",
+    "HP_EnergyModeHk3": "energy_mode_hk",
+    "HP_TWESoll": "dhw_setpoint",
+    "BufferSystem_TweSetpoint": "dhw_setpoint",
+    "HP_EinmalTWEPanel": "dhw_oneshot_trigger",
+    "BufferSystem_OneTimeTwe": "dhw_oneshot_trigger",
+    "HP_LowNoise": "quiet_mode",
+    "HPxyz_TemperatureAdjustMk1": "heating_curve_shift_mk1",
+    "HPxyz_TemperatureAdjustMk2": "heating_curve_shift_mk2",
+    "HPxyz_TemperatureAdjustMk3": "heating_curve_shift_hk",
+    "Rubin_IsDefrostingState": "is_defrosting",
     "Rubin_OperationHoursCompressor": "compressor_hours",
     "Rubin_CurrentOutputCapacityHeating": "modulation_pct",
     "Rubin_TemperatureSpreadHeating": "temp_spread",
     "Rubin_PvAvailablePower": "pv_available_power",
-    # BufferSystem (DeviceType=95)
-    "BufferSystem_TweTemperatureActual": "hot_water_temp",
-    "BufferSystem_TweSetpoint": "dhw_setpoint",
-    "BufferSystem_HeatingTemperatureActual": "buffer_temp",
-    "BufferSystem_HeatingSetpoint": "heating_setpoint",
-    "BufferSystem_OneTimeTwe": "dhw_oneshot_trigger",
-    "BufferSystem_HeaterElectricalPower": "heater_power",
+    "BufferSystem_HeaterRequestedElectricalPower": "heater_power",
+}
+
+# Alternative GUIDs for datapoints that have no WellKnownName on some firmware.
+_ALT_GUIDS = {
+    "87d40d2b-e363-42bf-b25c-7deeeb2082c2": "global_alarm",
+    "ea96c7b8-0040-44f0-a332-a9815e7d4061": "temp_spread",
 }
 
 
@@ -106,6 +156,11 @@ def _find_error_guid(raw, raw_str=None):
     """Return the first failing GUID from an error response, or None."""
     if raw_str is None:
         raw_str = json.dumps(raw)
+    exc_data = raw.get("ExceptionData")
+    data = exc_data.get("Data") if isinstance(exc_data, dict) else None
+    cfg_id = data.get("ConfigId") if isinstance(data, dict) else None
+    if isinstance(cfg_id, str) and cfg_id.lower() in _REVERSE_DP:
+        return cfg_id.lower()
     for field in ("ConfigId", "DatapointConfigId", "FailingConfigId"):
         val = raw.get(field)
         if isinstance(val, str) and val in _REVERSE_DP:
@@ -120,6 +175,28 @@ def _find_error_guid(raw, raw_str=None):
         if guid in raw_str:
             return guid
     return None
+
+
+def _read_dropping_unknown(post, device_id, guids):
+    """ReadValues for ``guids``; drop each GUID the device rejects by name and retry.
+
+    Returns (last_response, dropped_guids_in_order). Stops when the read is accepted,
+    when the rejection names no GUID still in the list, or when the list is empty.
+    """
+    remaining = list(guids)
+    dropped = []
+    raw = {}
+    while remaining:
+        payload = {"DatapointValues": [{"DatapointConfigId": g, "DeviceId": device_id} for g in remaining]}
+        raw = post("Datapoint/ReadValues", payload)
+        if raw.get("StatusCode", 0) == 0:
+            break
+        bad = _find_error_guid(raw)
+        if bad is None or bad not in remaining:
+            break
+        remaining.remove(bad)
+        dropped.append(bad)
+    return raw, dropped
 
 
 def _make_opener():
@@ -193,8 +270,11 @@ def main(host, password):
         dtype = device.get("DeviceType", "?")
         print(f"\n--- {name}  (DeviceType={dtype})  id={device_id} ---")
         try:
-            payload = {"DatapointValues": [{"DatapointConfigId": guid, "DeviceId": device_id} for guid in _DP.values()]}
-            raw = _post(opener, base, "Datapoint/ReadValues", payload)
+            raw, dropped = _read_dropping_unknown(
+                lambda ep, p: _post(opener, base, ep, p), device_id, list(_DP.values())
+            )
+            for guid in dropped:
+                print(f"Dropped (not on this device): {_REVERSE_DP[guid]} ({guid})")
             items = raw.get("ResponseData") or []
             print(f"Top-level response keys : {list(raw.keys())}")
             print(f"ResponseData item count : {len(items)}")
@@ -286,8 +366,8 @@ def main(host, password):
                     cfg = item.get("DatapointConfig") or {}
                     val_obj = item.get("DatapointValue") or {}
                     guid = item.get("DatapointConfigId") or cfg.get("DatapointConfigId") or "?"
-                    wkn = cfg.get("WellKnownName", "")
-                    display = cfg.get("DisplayName", "")
+                    wkn = cfg.get("WellKnownName") or ""
+                    display = cfg.get("DisplayName") or ""
                     unit = cfg.get("Unit") or ""
                     raw_val = val_obj.get("Value") if "Value" in val_obj else val_obj.get("NumericValue", "?")
                     value_str = f"{raw_val} {unit}".strip() if unit else str(raw_val)
@@ -315,15 +395,10 @@ def main(host, password):
                 if dp_guid in all_fav_guids:
                     supported.append(dp_key)
                     continue
-                wkn_for_key = next((wkn for wkn, k in _WKN_TO_DP.items() if k == dp_key), None)
-                if wkn_for_key:
-                    alt_guid = next(
-                        (g for g, w in guid_to_wkn.items() if w == wkn_for_key and g != dp_guid),
-                        None,
-                    )
-                    if alt_guid:
-                        guid_mismatch.append((dp_key, dp_guid, alt_guid))
-                        continue
+                alt_guid = next((g for g, w in guid_to_wkn.items() if _WKN_TO_DP.get(w) == dp_key), None)
+                if alt_guid:
+                    guid_mismatch.append((dp_key, dp_guid, alt_guid))
+                    continue
                 not_present.append(dp_key)
 
             if supported:
@@ -367,16 +442,20 @@ def main(host, password):
             if not configs:
                 print("  (no configs returned)")
                 continue
-            configs_sorted = sorted(configs, key=lambda c: c.get("Sort", 0))
+            configs_sorted = sorted(configs, key=lambda c: c.get("Sort") or 0)
             print(f"  {'GUID':<36}  {'WellKnownName':<36}  {'DisplayName':<30}  Unit  Bridge")
             print(f"  {'-' * 36}  {'-' * 36}  {'-' * 30}  ----  ------")
             for cfg in configs_sorted:
                 guid = cfg.get("DatapointConfigId", "?")
-                wkn = cfg.get("WellKnownName", "")
-                display = cfg.get("DisplayName", "")
+                wkn = cfg.get("WellKnownName") or ""
+                display = cfg.get("DisplayName") or ""
                 unit = cfg.get("Unit") or ""
-                if guid in _REVERSE_DP:
-                    bridge_tag = f"<- bridge: {_REVERSE_DP[guid]}"
+                if guid.lower() in _REVERSE_DP:
+                    bridge_tag = f"<- bridge: {_REVERSE_DP[guid.lower()]}"
+                elif wkn in _WKN_TO_DP:
+                    bridge_tag = f"<- bridge: {_WKN_TO_DP[wkn]} (by name)"
+                elif guid.lower() in _ALT_GUIDS:
+                    bridge_tag = f"<- bridge: {_ALT_GUIDS[guid.lower()]} (by alternative GUID)"
                 else:
                     bridge_tag = ""
                 print(f"  {guid:<36}  {wkn:<36}  {display:<30}  {unit:<4}  {bridge_tag}")

@@ -11,6 +11,7 @@ import asyncio
 import json as _json
 import sys
 import types
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -392,7 +393,7 @@ class TestPollConnError:
     def test_polling_remains_active(self, bridge, mock_client):
         mock_client.read_sensors.side_effect = KermiConnectionError("timeout")
         asyncio.run(bridge._poll({}))
-        assert bridge._polling_active is True
+        assert bridge._auth_retry_at is None
 
 
 # ── TestPollAuthError ─────────────────────────────────────────────────────────
@@ -418,10 +419,10 @@ class TestPollAuthError:
         events = [e for e in bridge.fire_event_calls if e["event"] == "kermi_bridge_auth_error"]
         assert len(events) == 1
 
-    def test_polling_stopped(self, bridge, mock_client):
+    def test_polling_pauses(self, bridge, mock_client):
         mock_client.read_sensors.side_effect = KermiAuthError("bad password")
         asyncio.run(bridge._poll({}))
-        assert bridge._polling_active is False
+        assert bridge._auth_retry_at is not None
 
     def test_subsequent_poll_is_noop(self, bridge, mock_client):
         mock_client.read_sensors.side_effect = KermiAuthError("bad password")
@@ -595,6 +596,16 @@ class TestSetQuietMode:
         asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": False}))
         mock_client.set_quiet_mode.assert_called_once_with(False)
 
+    @pytest.mark.parametrize("value, expected", [(1.0, True), (0.0, False), (1, True), (0, False), ("1.0", True)])
+    def test_set_quiet_mode_accepts_numbers(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize("value, expected", [("yes", True), ("No", False)])
+    def test_set_quiet_mode_accepts_yes_and_no(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
+
     def test_defaults_enabled_true(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {}))
         mock_client.set_quiet_mode.assert_called_once_with(True)
@@ -611,7 +622,7 @@ class TestSetQuietMode:
 class TestSetHeatingCurveShift:
     def test_calls_client_default_circuits(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 2}))
-        mock_client.set_heating_curve_shift.assert_called_once_with(2, None)
+        mock_client.set_heating_curve_shift.assert_called_once_with(2, ["MK1", "MK2"])
 
     def test_calls_client_with_circuits(self, bridge, mock_client):
         asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": -1, "circuits": ["HK"]}))
@@ -851,12 +862,14 @@ class TestMqttPoll:
         status_calls = [c for c in mqtt_bridge.call_service_calls if "kermi_bridge_status/state" in c.get("topic", "")]
         assert status_calls and status_calls[-1]["payload"] == "ok"
 
-    def test_auth_error_publishes_offline(self, mqtt_bridge, mock_client):
+    def test_auth_error_stays_visible(self, mqtt_bridge, mock_client):
+        """The status sensor shares the availability topic: "offline" would hide the auth_error."""
         mock_client.read_sensors.side_effect = KermiAuthError("bad pwd")
         mqtt_bridge.call_service_calls.clear()
         asyncio.run(mqtt_bridge._poll({}))
-        offline = [c for c in mqtt_bridge.call_service_calls if c.get("payload") == "offline"]
-        assert offline
+        assert not [c for c in mqtt_bridge.call_service_calls if c.get("payload") == "offline"]
+        assert _state_payloads(mqtt_bridge, "kermi_bridge_status") == ["auth_error"]
+        assert _state_payloads(mqtt_bridge, "kermi_outside_temp") == ["None"]
 
     def test_poll_publishes_oneshot_setpoint_state(self, mqtt_bridge):
         mqtt_bridge._mqtt_publish_sensors(_make_sensors(dhw_oneshot_setpoint=52.0))
@@ -926,7 +939,7 @@ class TestMqttCommandHandlers:
         mock_client.trigger_dhw_oneshot.assert_called_once()
 
     def test_heating_curve_shift_cmd(self, mqtt_bridge, mock_client):
-        asyncio.run(mqtt_bridge._do_set_heating_curve_shift(2, "mk1"))
+        asyncio.run(mqtt_bridge._do_set_heating_curve_shift(2, ["mk1"]))
         mock_client.set_heating_curve_shift.assert_called_once_with(2, ["MK1"])
 
     def test_heating_curve_shift_out_of_range(self, mqtt_bridge, mock_client):
@@ -1125,12 +1138,13 @@ class TestGlobalAlarmAndFanPowerMqtt:
         assert attr_calls
         assert _json.loads(attr_calls[-1]["payload"])["alarm_number"] == 7
 
-    def test_poll_publishes_global_alarm_unavailable_when_none(self, mqtt_bridge, mock_client):
+    def test_poll_publishes_global_alarm_unknown_when_none(self, mqtt_bridge, mock_client):
         mock_client.read_sensors.return_value = _make_sensors(global_alarm=None)
         mqtt_bridge.call_service_calls.clear()
         asyncio.run(mqtt_bridge._poll({}))
         state_calls = [c for c in mqtt_bridge.call_service_calls if "kermi_global_alarm/state" in c.get("topic", "")]
-        assert state_calls and state_calls[-1]["payload"] == "unavailable"
+        # binary sensor: "None" is HA's MQTT literal for unknown; "unavailable" matches neither ON nor OFF
+        assert state_calls and state_calls[-1]["payload"] == "None"
 
 
 # ── Write readback wiring (Plan 3 Task 3) ─────────────────────────────────────
@@ -1327,16 +1341,16 @@ class TestWritePathsVerified:
         calls = [c.args for c in mock_client.set_energy_mode.await_args_list]
         assert calls == [(EnergyMode.ECO, ["MK1", "MK2"]), (EnergyMode.ECO, ["MK2"])]
 
-    def test_curve_shift_accepts_a_single_circuit_string(self, bridge, mock_client):
+    def test_curve_shift_writes_one_circuit(self, bridge, mock_client):
         _DeviceState(mock_client)
-        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, "mk1"))
+        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, ["mk1"]))
         mock_client.set_heating_curve_shift.assert_awaited_once_with(2, ["MK1"])
         assert _records(bridge)["heating_curve_shift_mk1"]["state"] == "ok"
 
-    def test_curve_shift_default_circuits_pass_none_to_the_client(self, bridge, mock_client):
+    def test_curve_shift_default_circuits_are_the_configured_ones(self, bridge, mock_client):
         _DeviceState(mock_client)
-        self._go(bridge, lambda: bridge._do_set_heating_curve_shift(2, None))
-        mock_client.set_heating_curve_shift.assert_awaited_once_with(2, None)
+        self._go(bridge, lambda: bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 2}))
+        mock_client.set_heating_curve_shift.assert_awaited_once_with(2, ["MK1", "MK2"])
         assert set(_records(bridge)) == {"heating_curve_shift_mk1", "heating_curve_shift_mk2"}
 
     def test_write_error_logs_the_old_message_and_records_failed(self, bridge, mock_client):
@@ -1425,6 +1439,30 @@ _CTRL = {"heating_curve_shift_mk1": 1, "heating_curve_shift_mk2": 0, "heating_cu
 def _state_payloads(b, uid):
     topic = f"homeassistant/energy_manager/kermi_bridge/sensor/{uid}/state"
     return [c["payload"] for c in b.call_service_calls if c.get("topic") == topic]
+
+
+class TestPollUnknownPayloads:
+    """End to end: discovery, then a poll with missing values — HA only accepts "None" (unknown) there."""
+
+    def test_missing_cop_publishes_none(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.return_value = _make_sensors(cop=None, cop_heating_live=None, cop_dhw_live=None)
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        for uid in ("kermi_cop", "kermi_cop_heating_live", "kermi_cop_dhw_live"):
+            assert _state_payloads(mqtt_bridge, uid) == ["None"], uid
+
+    def test_missing_binary_sensors_publish_none(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.return_value = _make_sensors(evu_status=None, global_alarm=None)
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        assert _state_payloads(mqtt_bridge, "kermi_evu_lock") == ["None"]
+        assert _state_payloads(mqtt_bridge, "kermi_global_alarm") == ["None"]
+
+    def test_text_sensor_keeps_unavailable(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.return_value = _make_sensors(is_defrosting=None)
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        assert _state_payloads(mqtt_bridge, "kermi_is_defrosting") == ["unavailable"]
 
 
 class TestPollControlTruth:
@@ -1644,3 +1682,375 @@ class TestCircuitNormalisation:
         asyncio.run(bridge._svc_set_heating_curve_shift("default", "kermi_bridge", "x", {"shift": 1, "circuits": []}))
         mock_client.set_heating_curve_shift.assert_not_awaited()
         assert any("[ERROR]" in msg and "empty" in msg for msg in bridge._log_output)
+
+
+# ── Local review 2026-12-23 ───────────────────────────────────────────────────
+
+
+class TestWriteVerifyWindow:
+    """README: `kermi_write_verify` state is the number of failures in the last 24 h."""
+
+    @staticmethod
+    def _states(bridge) -> list[str]:
+        return [
+            c["payload"]
+            for c in bridge.call_service_calls
+            if c["service"] == "mqtt/publish" and c["topic"].endswith("/kermi_write_verify/state")
+        ]
+
+    def test_poll_republishes_when_a_failure_leaves_the_window(self, mqtt_bridge):
+        now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+        mqtt_bridge._verifier._now = lambda: now
+        mqtt_bridge._verifier._account("quiet_mode", "failed", "no effect")
+        mqtt_bridge._verifier._emit()
+        assert self._states(mqtt_bridge)[-1] == "1"
+
+        now += timedelta(hours=25)
+        asyncio.run(mqtt_bridge._poll({}))
+        assert self._states(mqtt_bridge)[-1] == "0"
+
+    def test_poll_does_not_republish_an_unchanged_count(self, mqtt_bridge):
+        before = len(self._states(mqtt_bridge))
+        asyncio.run(mqtt_bridge._poll({}))
+        assert len(self._states(mqtt_bridge)) == before
+
+
+class TestQuietModeInput:
+    @pytest.mark.parametrize(
+        "value,expected",
+        [("off", False), ("false", False), ("0", False), (0, False), ("on", True), ("True", True), (1, True)],
+    )
+    def test_service_reads_text_values(self, bridge, mock_client, value, expected):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize("value", ["maybe", "", None, "unavailable"])
+    def test_service_rejects_other_values(self, bridge, mock_client, value):
+        asyncio.run(bridge._svc_set_quiet_mode(None, None, None, {"enabled": value}))
+        mock_client.set_quiet_mode.assert_not_called()
+        assert any("[ERROR]" in m and "set_quiet_mode" in m for m in bridge._log_output)
+
+    def test_mqtt_rejects_an_unknown_payload(self, mqtt_bridge, monkeypatch):
+        scheduled = []
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", lambda coro, loop: (scheduled.append(1), coro.close()))
+        mqtt_bridge._on_cmd_quiet_mode({"payload": "garbage"})
+        assert scheduled == []
+        assert any("[ERROR]" in m and "set_quiet_mode" in m for m in mqtt_bridge._log_output)
+
+
+# ── Non-finite control values, EVU lock display ───────────────────────────────
+
+
+class TestNonFiniteControlValues:
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_they_are_not_published_and_do_not_cost_the_poll(self, mqtt_bridge, mock_client, value):
+        mock_client.read_control = AsyncMock(return_value={"dhw_setpoint": value, "heating_curve_shift_mk1": value})
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        for uid in ("kermi_dhw_setpoint", "kermi_heating_curve_shift_mk1"):
+            assert _state_payloads(mqtt_bridge, uid) == []
+        assert _state_payloads(mqtt_bridge, "kermi_hot_water_temp") == ["55.0"]
+        assert _state_payloads(mqtt_bridge, "kermi_bridge_status") == ["ok"]
+
+    @pytest.mark.parametrize("key", ["dhw_setpoint", "heating_curve_shift_mk1"])
+    def test_the_readback_treats_them_as_unreadable(self, mqtt_bridge, mock_client, key):
+        mock_client.read_values = AsyncMock(return_value={key: float("inf")})
+        assert asyncio.run(mqtt_bridge._read_canonical(key)) is None
+
+
+class TestEvuLockDisplay:
+    def test_evu_lock_has_no_device_class(self, mqtt_bridge, bridge, mock_client):
+        """Device class "lock" showed "Unlocked" while the utility lock was active."""
+        configs = [c for c in mqtt_bridge.call_service_calls if c["topic"].endswith("kermi_evu_lock/config")]
+        payload = _json.loads([c["payload"] for c in configs if c["payload"]][-1])
+        assert "device_class" not in payload
+        asyncio.run(bridge._poll({}))
+        calls = [c for c in bridge.set_state_calls if c["entity_id"] == "binary_sensor.kermi_evu_lock"]
+        assert calls[-1]["attributes"] == {}
+
+
+# ── Repeated commands, circuits of service calls ──────────────────────────────
+
+
+class TestBackAndForth:
+    """A, B, A within the cooldown must end on A; only a true repeat is dropped."""
+
+    @pytest.fixture(autouse=True)
+    def capture_scheduled(self, monkeypatch):
+        self.scheduled = 0
+
+        def _schedule(coro, _loop):
+            self.scheduled += 1
+            coro.close()
+
+        monkeypatch.setattr("kermi_bridge.kermi_bridge.asyncio.run_coroutine_threadsafe", _schedule)
+
+    @pytest.mark.parametrize(
+        ("handler", "args", "a", "b"),
+        [
+            ("_on_cmd_energy_mode", ("mk1",), "COMFORT", "ECO"),
+            ("_on_cmd_wez_mode", (1,), "BOTH", "AUTO"),
+            ("_on_cmd_dhw_setpoint", (), "50", "45"),
+            ("_on_cmd_dhw_oneshot_setpoint", (), "52", "48"),
+            ("_on_cmd_quiet_mode", (), "ON", "OFF"),
+            ("_on_cmd_heating_curve_shift", ("MK1",), "2", "0"),
+        ],
+    )
+    def test_back_and_forth_ends_on_the_last_value(self, mqtt_bridge, handler, args, a, b):
+        for payload in (a, b, a, a):  # the fourth is a true repeat
+            getattr(mqtt_bridge, handler)(*args, {"payload": payload})
+        assert self.scheduled == 3
+
+    def test_same_number_written_differently_is_a_repeat(self, mqtt_bridge):
+        mqtt_bridge._on_cmd_dhw_setpoint({"payload": "52"})
+        mqtt_bridge._on_cmd_dhw_setpoint({"payload": "52.0"})
+        assert self.scheduled == 1
+
+    def test_circuits_do_not_share_the_limit(self, mqtt_bridge):
+        mqtt_bridge._on_cmd_heating_curve_shift("MK1", {"payload": "2"})
+        mqtt_bridge._on_cmd_heating_curve_shift("MK2", {"payload": "2"})
+        assert self.scheduled == 2
+
+
+class TestCommandOrder:
+    def test_back_and_forth_is_written_in_order(self, mqtt_bridge, mock_client):
+        """The first write hangs while the next two commands arrive: worst case for their order."""
+        written = []
+
+        async def _run():
+            loop = mqtt_bridge._loop = asyncio.get_running_loop()
+            release = asyncio.Event()
+
+            async def _write(mode, _circuits):
+                if not written:
+                    written.append(mode.name)
+                    await release.wait()
+                else:
+                    written.append(mode.name)
+
+            async def _read(_keys):
+                return {"energy_mode_mk1": int(EnergyMode[written[-1]]) if written else int(EnergyMode.NORMAL)}
+
+            mock_client.set_energy_mode.side_effect = _write
+            mock_client.read_values.side_effect = _read
+            mqtt_bridge._verifier._sleep = _instant_sleep
+            for payload in ("COMFORT", "ECO", "COMFORT"):
+                await loop.run_in_executor(None, mqtt_bridge._on_cmd_energy_mode, "mk1", {"payload": payload})
+            await asyncio.sleep(0.02)
+            assert written == ["COMFORT"]
+            release.set()
+            await asyncio.sleep(0.02)
+            await mqtt_bridge._verifier.wait_idle()
+
+        asyncio.run(_run())
+        assert written == ["COMFORT", "ECO", "COMFORT"]
+        record = _records(mqtt_bridge)["energy_mode_mk1"]
+        assert (record["expected"], record["state"]) == ("COMFORT", "ok")
+
+    def test_oneshot_setpoints_do_not_overlap(self, mqtt_bridge, mock_client):
+        finished = []
+
+        async def _write(temp):
+            await asyncio.sleep(0.02 if temp == 52.0 else 0)  # the first one is the slowest
+            finished.append(temp)
+
+        async def _run():
+            mock_client.set_dhw_oneshot_setpoint.side_effect = _write
+            await asyncio.gather(*(mqtt_bridge._do_set_dhw_oneshot_setpoint(t) for t in (52.0, 48.0, 50.0)))
+
+        asyncio.run(_run())
+        assert finished == [52.0, 48.0, 50.0]
+
+
+class TestServiceCircuits:
+    @staticmethod
+    def _mode(bridge, circuits):
+        asyncio.run(bridge._svc_set_energy_mode(None, None, None, {"mode": "ECO", "circuits": circuits}))
+
+    @staticmethod
+    def _shift(bridge, circuits):
+        asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 1, "circuits": circuits}))
+
+    def test_curve_shift_defaults_to_the_configured_circuits(self, bridge, mock_client):
+        bridge._circuits = ["MK1"]
+        asyncio.run(bridge._svc_set_heating_curve_shift(None, None, None, {"shift": 1}))
+        mock_client.set_heating_curve_shift.assert_called_once_with(1, ["MK1"])
+
+    @pytest.mark.parametrize("name", ["MK2", "mk2"])
+    def test_single_circuit_name(self, bridge, mock_client, name):
+        self._mode(bridge, name)
+        self._shift(bridge, name)
+        mock_client.set_energy_mode.assert_called_once_with(EnergyMode.ECO, ["MK2"])
+        mock_client.set_heating_curve_shift.assert_called_once_with(1, ["MK2"])
+
+    @pytest.mark.parametrize("circuits", ["", [], [1, "MK1"], 5, "MK9"])
+    def test_bad_circuits_are_refused(self, bridge, mock_client, circuits):
+        self._mode(bridge, circuits)
+        self._shift(bridge, circuits)
+        mock_client.set_energy_mode.assert_not_called()
+        mock_client.set_heating_curve_shift.assert_not_called()
+        assert sum("[ERROR]" in m for m in bridge._log_output) == 2
+
+
+# ── Outage, login retry, overlapping polls ────────────────────────────────────
+
+
+class TestOutage:
+    def test_sensors_lose_their_value_at_max_failures(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.side_effect = KermiConnectionError("timeout")
+        mqtt_bridge.call_service_calls.clear()
+        for _ in range(2):
+            asyncio.run(mqtt_bridge._poll({}))
+        assert _state_payloads(mqtt_bridge, "kermi_outside_temp") == []
+        asyncio.run(mqtt_bridge._poll({}))
+        expected = {"kermi_outside_temp": "None", "kermi_evu_lock": "None", "kermi_global_alarm": "None"}
+        expected |= {"kermi_hp_state": "unavailable", "kermi_is_defrosting": "unavailable"}
+        for uid, payload in expected.items():
+            assert _state_payloads(mqtt_bridge, uid) == [payload], uid
+
+    def test_controls_keep_their_value_in_an_outage(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.side_effect = KermiConnectionError("timeout")
+        mqtt_bridge.call_service_calls.clear()
+        for _ in range(4):
+            asyncio.run(mqtt_bridge._poll({}))
+        for uid in ("kermi_energy_mode_mk1", "kermi_wez1_betriebsart", "kermi_dhw_setpoint", "kermi_quiet_mode"):
+            assert _state_payloads(mqtt_bridge, uid) == []
+        assert not [c for c in mqtt_bridge.call_service_calls if c.get("payload") == "offline"]
+
+    def test_legacy_sensors_lose_their_value_at_max_failures(self, bridge, mock_client):
+        mock_client.read_sensors.side_effect = KermiConnectionError("timeout")
+        for _ in range(2):
+            asyncio.run(bridge._poll({}))
+        assert {c["entity_id"] for c in bridge.set_state_calls} == {"sensor.kermi_bridge_status"}
+        asyncio.run(bridge._poll({}))
+        gone = {c["entity_id"] for c in bridge.set_state_calls if c["state"] == "unavailable"}
+        assert set(_ALL_SENSOR_ENTITIES) <= gone
+
+    def test_values_return_after_recovery(self, mqtt_bridge, mock_client):
+        mock_client.read_sensors.side_effect = KermiConnectionError("timeout")
+        for _ in range(3):
+            asyncio.run(mqtt_bridge._poll({}))
+        mock_client.read_sensors.side_effect = None
+        mqtt_bridge.call_service_calls.clear()
+        asyncio.run(mqtt_bridge._poll({}))
+        assert _state_payloads(mqtt_bridge, "kermi_outside_temp") == ["5.0"]
+        assert _state_payloads(mqtt_bridge, "kermi_evu_lock") == ["OFF"]
+        assert _state_payloads(mqtt_bridge, "kermi_bridge_status") == ["ok"]
+
+
+class TestLoginRetry:
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch):
+        self.now = 10_000.0
+        monkeypatch.setattr("kermi_bridge.kermi_bridge.time.monotonic", lambda: self.now)
+
+    def _poll_at(self, bridge, t):
+        self.now = 10_000.0 + t
+        asyncio.run(bridge._poll({}))
+
+    def test_login_is_retried_after_5_min_then_every_30(self, bridge, mock_client):
+        mock_client.read_sensors.side_effect = KermiAuthError("rejected")
+        tried = []
+        for t in range(0, 6001, 30):
+            before = mock_client.read_sensors.await_count
+            self._poll_at(bridge, t)
+            if mock_client.read_sensors.await_count > before:
+                tried.append(t)
+        assert tried == [0, 300, 2100, 3900, 5700]
+
+    def test_auth_event_fires_once_per_streak(self, bridge, mock_client):
+        def events():
+            return sum(e["event"] == "kermi_bridge_auth_error" for e in bridge.fire_event_calls)
+
+        mock_client.read_sensors.side_effect = KermiAuthError("rejected")
+        self._poll_at(bridge, 0)
+        self._poll_at(bridge, 300)
+        assert events() == 1
+        mock_client.read_sensors.side_effect = None
+        self._poll_at(bridge, 2100)
+        mock_client.read_sensors.side_effect = KermiAuthError("rejected")
+        self._poll_at(bridge, 2130)
+        assert events() == 2
+        self._poll_at(bridge, 2430)  # a new streak starts with the short interval again
+        assert mock_client.read_sensors.await_count == 5
+
+    def test_refused_then_unreachable_then_good(self, bridge, mock_client):
+        states = []
+        for t, effect in ((0, KermiAuthError("no")), (300, KermiConnectionError("gone")), (330, None)):
+            mock_client.read_sensors.side_effect = effect
+            self._poll_at(bridge, t)
+            states.append([c for c in bridge.set_state_calls if c["entity_id"].endswith("bridge_status")][-1]["state"])
+        assert states == ["auth_error", "unavailable", "ok"]
+
+    def test_refresh_retries_a_rejected_login_at_once(self, bridge, mock_client):
+        mock_client.read_sensors.side_effect = KermiAuthError("rejected")
+        self._poll_at(bridge, 0)
+        asyncio.run(bridge._svc_refresh(None, None, None, {}))
+        assert mock_client.read_sensors.await_count == 2
+
+
+class TestOverlappingPolls:
+    @staticmethod
+    def _slow_read(mock_client):
+        gate = asyncio.Event()
+
+        async def _read():
+            await gate.wait()
+            return _make_sensors()
+
+        mock_client.read_sensors = AsyncMock(side_effect=_read)
+        return gate
+
+    def test_timer_poll_is_skipped_while_one_runs(self, bridge, mock_client):
+        async def _run():
+            gate = self._slow_read(mock_client)
+            first = asyncio.create_task(bridge._poll({}))
+            await asyncio.sleep(0)
+            await asyncio.wait_for(bridge._poll({}), 1)
+            gate.set()
+            await first
+
+        asyncio.run(_run())
+        assert mock_client.read_sensors.await_count == 1
+
+    def test_refresh_waits_for_the_running_poll(self, bridge, mock_client):
+        async def _run():
+            gate = self._slow_read(mock_client)
+            tasks = [asyncio.create_task(bridge._poll({}))]
+            await asyncio.sleep(0)
+            tasks.append(asyncio.create_task(bridge._svc_refresh(None, None, None, {})))
+            await asyncio.sleep(0.01)
+            assert mock_client.read_sensors.await_count == 1
+            gate.set()
+            await asyncio.gather(*tasks)
+
+        asyncio.run(_run())
+        assert mock_client.read_sensors.await_count == 2
+
+    @pytest.mark.parametrize("stop_during", ["read_sensors", "failing read_sensors", "read_control"])
+    def test_nothing_is_published_after_terminate(self, mqtt_bridge, mock_client, stop_during):
+        async def _run():
+            gate = asyncio.Event()
+
+            async def _wait(*_a):
+                await gate.wait()
+                if stop_during.startswith("failing"):
+                    raise KermiConnectionError("client is closed")
+                return {} if stop_during == "read_control" else _make_sensors()
+
+            setattr(mock_client, stop_during.split()[-1], AsyncMock(side_effect=_wait))
+            poll = asyncio.create_task(mqtt_bridge._poll({}))
+            await asyncio.sleep(0.01)
+            await mqtt_bridge.terminate()
+            mqtt_bridge.call_service_calls.clear()
+            gate.set()
+            await poll
+
+        asyncio.run(_run())
+        assert mqtt_bridge.call_service_calls == []
+
+
+def test_cleanup_covers_lower_case_curve_shift_topics(mqtt_bridge):
+    cleared = {c["topic"] for c in mqtt_bridge.call_service_calls if c.get("payload") == ""}
+    for name in ("mk1", "MK1", "mk2", "MK2"):
+        assert f"homeassistant/number/kermi_heating_curve_shift_{name}/config" in cleared

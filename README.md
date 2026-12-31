@@ -2,7 +2,7 @@
 
 *Local API bridge for the Kermi x-change heat pump — full Home Assistant control, no cloud, no Modbus.*
 
-![Version](https://img.shields.io/badge/version-v0.12.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-191%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
+![Version](https://img.shields.io/badge/version-v0.15.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-634%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
 
 AppDaemon app that bridges the **Kermi x-change dynamic** heat pump (x-center Interfacemodul) to Home Assistant via its local HTTP API. Publishes 20+ `sensor.kermi_*` entities and six control services — with no Modbus adapter, no cloud dependency, and no third-party middleware.
 
@@ -22,6 +22,7 @@ The bridge auto-detects firmware at startup via WellKnownName resolution and sel
 - [Installation](#installation)
   - [Manual installation (recommended)](#manual-installation-recommended)
   - [Via HACS (experimental)](#via-hacs-experimental)
+  - [Updating](#updating)
 - [Config reference](#config-reference)
 - [Verifying the installation](#verifying-the-installation)
 - [Firmware variants](#firmware-variants)
@@ -63,6 +64,8 @@ git clone <repo-url>
 #   /config/appdaemon/apps                        (if app_dir points to HA config)
 cp -r kermi-ha-bridge/apps/kermi_bridge <apps_dir>/
 ```
+
+No extra Python packages are needed beyond AppDaemon's bundled `aiohttp` and `pyyaml`.
 
 **Step 2 — Register the app**
 
@@ -139,6 +142,10 @@ See [Config reference](#config-reference) for all options.
 
 Then verify: see [Verifying the installation](#verifying-the-installation).
 
+### Updating
+
+Replace all `*.py` files in `<apps_dir>/kermi_bridge/`, keep your `config.yaml`, and restart AppDaemon. Read "Upgrading" in the [changelog](CHANGELOG.md) first.
+
 ---
 
 ## Config reference
@@ -172,7 +179,7 @@ The following keys go in `apps.yaml` (not `config.yaml`), under the `kermi_bridg
 After restarting AppDaemon, check the following in **HA Developer Tools → States**:
 
 - [ ] `sensor.kermi_bridge_status` = `ok`
-- [ ] `sensor.kermi_outside_temp` shows a plausible value (not `unavailable`)
+- [ ] `sensor.kermi_outside_temp` shows a plausible value (not `unknown` or `unavailable`)
 - [ ] All `sensor.kermi_*` entities are present and updating
 
 Test a service call in **Developer Tools → Services**:
@@ -198,9 +205,11 @@ The bridge supports two Kermi firmware families. It detects which one is running
 | Classic (original x-change dynamic) | `HP_*` | 20 (all classic sensors) |
 | Rubin / x-change dynamic pro | `Rubin_*`, `BufferSystem_*` | 26 (20 classic + 6 Rubin-only) |
 
-**Rubin-only sensors** (see [Published entities](#published-entities)) report `unavailable` on classic firmware — this is expected. They become active only when the x-center identifies as Rubin/BufferSystem firmware.
+**Rubin-only sensors** (see [Published entities](#published-entities)) report no value on classic firmware (`unknown`, or `unavailable` for text sensors, see [Missing values](#missing-values)) — this is expected. They become active only when the x-center identifies as Rubin/BufferSystem firmware.
 
-If GUID resolution fails at startup (e.g. the x-center is temporarily unreachable), the bridge falls back to the hardcoded classic GUIDs and logs a warning. Reconnect will retry resolution.
+**x-change dynamic pro (Rubin with two power modules), experimental:** the bridge maps outside temperature, MK1 flow temperature and setpoint, WEZ 1/2 status (raw integer codes, not yet verified on this firmware), global alarm and temperature spread. When exactly one heating power module is identified (WizardAnswer `PowermoduleFunctionType` 1), heating-side DeviceType 95 values (buffer temperature, heating setpoint, MK1 flow temperature and setpoint, WEZ 2 status) are read from it; this applies to DeviceType 95 only. If the heating module cannot be identified, MK1 flow temperature/setpoint and WEZ 2 status stay without a value rather than being read from a possibly wrong module; WEZ 1 status does the same when the DHW module cannot be identified. Not available on this firmware: kWh counters, SCOP, average COP, EVU status, alarm number, fan power, MK2 flow temperature, quiet mode and PV available power (they stay without a value). Writable controls (energy mode, curve shift, WEZ mode), WEZ operating hours and per-module heater power are not supported yet. Re-mapped or re-routed datapoints (outside temperature only if its device changes) are read on probation in a request of their own until confirmed on real hardware, so datapoints the device does not know can never blank them.
+
+If GUID resolution fails at startup (e.g. the x-center is temporarily unreachable), the bridge falls back to the hardcoded classic GUIDs and logs a warning. It asks again for the missing part after an hour, then at growing intervals up to a day, without a restart.
 
 ---
 
@@ -221,6 +230,17 @@ Every control write is read back from the x-center after `kermi_bridge.readback_
 ---
 
 ## Published entities
+
+### Missing values
+
+When the heat pump does not deliver a value, or delivers an invalid number, numeric sensors (anything with a unit or state class, e.g.
+temperatures, power, COP) and binary sensors (EVU lock, global alarm) show `unknown`. Text sensors (HP state,
+WEZ status, defrosting, bridge status) show `unavailable`. HA rejects any non-numeric text on a numeric sensor
+and would otherwise keep showing the last reading.
+
+The same happens to all sensors when the heat pump cannot be read: after `max_failures` failed polls in a row, or at once
+when the login is rejected. Controls (energy modes, WEZ modes, setpoints, curve shift, quiet mode) keep their last value.
+`sensor.kermi_bridge_status` stays available and shows the reason.
 
 Sensors available on **all firmware**:
 
@@ -251,7 +271,7 @@ Sensors available on **all firmware**:
 | `sensor.kermi_bridge_status` | Bridge health (`ok` / `unavailable` / `auth_error`) |
 | `sensor.kermi_write_verify` | Write readback outcomes: state = failures in the last 24 h; attributes `schema`, `records`, `last_failure` (MQTT mode only; see Write readback) |
 
-Sensors available on **Rubin / x-change dynamic pro firmware only** (show `unavailable` on classic):
+Sensors available on **Rubin / x-change dynamic pro firmware only** (no value on classic):
 
 | Entity | Description |
 |---|---|
@@ -270,13 +290,13 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (show `unava
 
 | Service | Key parameters | Notes |
 |---|---|---|
-| `kermi_bridge/set_energy_mode` | `mode` (ECO/NORMAL/COMFORT/CUSTOM), `circuits` (optional) | Primary control lever for heat pump optimiser |
+| `kermi_bridge/set_energy_mode` | `mode` (ECO/NORMAL/COMFORT/CUSTOM), `circuits` (optional: one name or a list; default: the configured `circuits`) | Primary control lever for heat pump optimiser |
 | `kermi_bridge/refresh` | — | Force an immediate poll |
 | `kermi_bridge/set_dhw_setpoint` | `temperature` (float, °C) | Sets DHW tank setpoint (0–85 °C) |
 | `kermi_bridge/trigger_dhw_oneshot` | — | Triggers a one-shot DHW heat cycle |
 | `kermi_bridge/set_dhw_oneshot_setpoint` | `temperature` (float, °C) | Sets the one-shot DHW target (0–85 °C). Legacy mode only (`mqtt_discovery: false`); in MQTT mode use `number.heizungskeller_em_kermi_bridge_kermi_dhw_one_shot_setpoint`. Does not start a cycle — use `trigger_dhw_oneshot`. Heat-pump-only ceiling (~54 °C) is a caller concern |
 | `kermi_bridge/set_quiet_mode` | `enabled` (bool) | Enables/disables compressor quiet mode |
-| `kermi_bridge/set_heating_curve_shift` | `shift` (int, K), `circuits` (optional) | Parallel-shifts the heating curve for the specified circuit(s) |
+| `kermi_bridge/set_heating_curve_shift` | `shift` (int, K), `circuits` (optional: one name or a list; default: the configured `circuits`) | Parallel-shifts the heating curve for the specified circuit(s) |
 
 **EnergyMode values:**
 
@@ -294,7 +314,7 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (show `unava
 | Event | Meaning |
 |---|---|
 | `kermi_bridge_connection_error` | Consecutive failures reached `max_failures`; polling continues |
-| `kermi_bridge_auth_error` | Authentication permanently failed; polling stopped |
+| `kermi_bridge_auth_error` | Login rejected (once per streak); the bridge tries again after 5 min, then every 30 min |
 
 ---
 
@@ -303,10 +323,17 @@ Sensors available on **Rubin / x-change dynamic pro firmware only** (show `unava
 | Symptom | Likely cause |
 |---|---|
 | `No module named 'kermi_bridge'` in AppDaemon log | Files are in the wrong directory or named with hyphens. Check the `Import paths:` line in the log to find the expected app dir, then verify `kermi_bridge/` (underscored) exists directly inside it. |
-| `sensor.kermi_bridge_status` = `auth_error` | Wrong password or x-center blocked the session — check unit sticker |
+| `sensor.kermi_bridge_status` = `auth_error` | Wrong password or x-center blocked the session — check unit sticker. Retried after 5 min, then every 30 min; a manual refresh tries at once |
 | `sensor.kermi_bridge_status` = `unavailable` | Host unreachable; check IP and `nc -zv <ip> 80` |
-| All sensors `unavailable` after poll | Device ID mismatch; try omitting `device_id` to force auto-discovery |
-| Rubin-only sensors always `unavailable` | x-center is running classic firmware — this is expected; those sensors only exist on Rubin/x-change dynamic pro firmware |
+| All sensors `unknown` / `unavailable` after poll | Device ID mismatch; try omitting `device_id` to force auto-discovery |
+| Log info `N datapoint(s) not confirmed by the device catalogue, read separately (DeviceType 0 is not consulted): …` | Informational. The device does not list those datapoints (DeviceType 0 is not consulted), so the bridge reads them in a second request that cannot affect the other sensors. This costs one extra request per poll. |
+| Log warning `unconfirmed datapoint(s) rejected by the device, retrying in 60 min: …` | The device really does not know those datapoints. They stay without a value and are retried hourly; every other sensor is unaffected. Open an issue with the listed names and your firmware if you expected them to exist. |
+| Log warning `datapoint listed in the device catalogue but rejected, reading it separately: <key>` | That datapoint is in the main batch (normally because the device catalogue lists it) but the device rejected it, which would otherwise fail the whole read. The bridge now reads it in the separate request until the bridge (AppDaemon app) restarts, so every other sensor keeps working. If that request is rejected too, the datapoint is handled like an unconfirmed one (no value, retried hourly). Open an issue with the name and your firmware if you expected it to exist. |
+| Log warning `device rejected too many catalogue-listed datapoints in one read (N) — treating as a read failure` | The device rejected many datapoints of the main batch at once, which points to a temporary device or session problem rather than unknown datapoints. Nothing is moved to the separate request; the read fails and is retried on the next poll. If it persists, run `diagnose_kermi.py` and open an issue with its output. |
+| Log warning `read of unconfirmed datapoints (probation) rejected, not an unknown GUID: …` (or `(unconfirmed)`) | The device rejected the separate request for a reason other than an unknown datapoint. Only the datapoints read separately are skipped (logged once per streak and per request, i.e. probation and other unconfirmed datapoints separately; INFO `reads of unconfirmed datapoints (probation) recovered` on recovery); every other sensor is unaffected. |
+| Log info `N datapoint(s) on probation (new mapping), read separately: …` | Informational. Those datapoints were re-mapped or re-routed for your firmware (x-change dynamic pro), so they are read in a request of their own; if one is wrong only that sensor is lost, and unknown datapoints cannot affect them. This costs one more request per poll. |
+| Log info `cannot identify a single heating power module (N found among M)` | x-change dynamic pro with several power modules: the bridge could not tell which one is the heating module (WizardAnswer missing, or more than one heating module). Heating-side datapoints are not re-routed; MK1 flow temperature/setpoint and WEZ 2 status stay without a value rather than being read from a possibly wrong module. Open an issue with the `Device/GetAllDevices` output (`diagnose_kermi.py` section 2). |
+| Rubin-only sensors always `unknown` / `unavailable` | x-center is running classic firmware — this is expected; those sensors only exist on Rubin/x-change dynamic pro firmware |
 | Bridge not appearing in HA at all | AppDaemon log error — check `em_config_path` in `apps.yaml` is an absolute path and the file exists |
 | MQTT entities not appearing | `mqtt_discovery: true` is set but no MQTT broker is configured in AppDaemon — check AppDaemon's `appdaemon.yaml` for a `plugins.MQTT` block |
 

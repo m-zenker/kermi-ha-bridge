@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import operator
 import time
 from collections.abc import Callable
@@ -42,6 +43,32 @@ _WEZ_MODE_NAMES = {e.name: e for e in WezMode}
 _DHW_MAX_C = 60.0
 
 
+# Pause after a rejected login: short once (the x-center may just be starting), then long.
+_AUTH_RETRY_FIRST_S = 300.0
+_AUTH_RETRY_S = 1800.0
+
+_BOOL_WORDS = {"on": True, "true": True, "yes": True, "off": False, "false": False, "no": False}
+
+
+def _parse_bool(value: Any) -> bool | None:
+    """True/False for a bool, 0/1 or an on/off, true/false or yes/no text; None for anything else."""
+    word = str(value).strip().lower()
+    if word in _BOOL_WORDS:
+        return _BOOL_WORDS[word]
+    try:
+        return {1.0: True, 0.0: False}.get(float(word))
+    except ValueError:
+        return None
+
+
+def _finite(raw: Any) -> float:
+    """float(raw); ValueError for NaN and infinity, which are no reading."""
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"not a finite number: {raw!r}")
+    return value
+
+
 def _norm_energy_mode(raw: Any) -> str:
     return EnergyMode(int(raw)).name
 
@@ -60,7 +87,7 @@ _VERIFY_READ: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "heating_curve_shift_mk1": ("heating_curve_shift_mk1", lambda v: int(v)),
     "heating_curve_shift_mk2": ("heating_curve_shift_mk2", lambda v: int(v)),
     "heating_curve_shift_hk": ("heating_curve_shift_hk", lambda v: int(v)),
-    "dhw_setpoint": ("dhw_setpoint", lambda v: float(v)),
+    "dhw_setpoint": ("dhw_setpoint", _finite),
     "quiet_mode": ("quiet_mode", lambda v: bool(v)),
 }
 # Keys whose device truth comes from the separate control read (the other keys come from the main read).
@@ -126,7 +153,7 @@ _ALL_SENSOR_ENTITIES = [
 ]
 
 # Static HA attributes for each published entity (device_class, state_class, etc.).
-# Used by both _publish_sensors() and _mark_all_unavailable() so attributes are
+# Used by both _publish_sensors() and _clear_sensor_values() so attributes are
 # preserved even when state transitions to "unavailable".
 _ENTITY_ATTRS: dict[str, dict] = {
     "sensor.kermi_outside_temp": {"device_class": "temperature", "unit_of_measurement": "°C"},
@@ -162,7 +189,7 @@ _ENTITY_ATTRS: dict[str, dict] = {
     },
     "sensor.kermi_hp_state": {},
     "sensor.kermi_smart_grid_status": {},
-    "binary_sensor.kermi_evu_lock": {"device_class": "lock"},
+    "binary_sensor.kermi_evu_lock": {},
     "sensor.kermi_electricity_heating_kwh": {
         "device_class": "energy",
         "state_class": "total_increasing",
@@ -275,8 +302,12 @@ class KermiBridge(MQTTMixin, hass.Hass):
         self._max_failures: int = kb["max_failures"]
         self._circuits: list[str] = kb["circuits"]
         self._consecutive_failures: int = 0
-        self._polling_active: bool = True
-        self._last_cmd_ts: dict[str, float] = {}
+        self._last_cmd: dict[str, tuple[Any, float]] = {}  # setting -> last accepted (value, time)
+        self._oneshot_lock = asyncio.Lock()  # one-shot setpoints are written in the order they came
+        self._auth_failures: int = 0  # rejected logins since the last good poll
+        self._auth_retry_at: float | None = None  # monotonic; timer polls pause until then
+        self._poll_lock = asyncio.Lock()
+        self._stopping: bool = False
 
         self._loop = asyncio.get_running_loop()
         self._client = KermiClient(
@@ -287,6 +318,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         )
         self._readback_delay_s: float = kb["readback_delay_s"]
         self._control_read_failed: bool = False
+        self._verify_failures: int = 0  # last published kermi_write_verify state
         self._verifier = AsyncWriteVerifier(
             publish=self._publish_verify,
             log=lambda message, level="INFO": self.log(message, level=level),
@@ -328,8 +360,8 @@ class KermiBridge(MQTTMixin, hass.Hass):
         specs += [("number", "kermi_dhw_setpoint")]
         # Number: per-circuit heating curve shifts
         for circuit in self._circuits:
-            uid = f"kermi_heating_curve_shift_{circuit}"
-            specs += [("number", uid)]
+            for name in (circuit, circuit.lower()):  # both spellings were published
+                specs += [("number", f"kermi_heating_curve_shift_{name}")]
         # Switch: quiet mode
         specs += [("switch", "kermi_quiet_mode")]
         # Buttons
@@ -366,7 +398,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         )
 
         # Binary sensor
-        self._mqtt_publish_binary_sensor_discovery("kermi_evu_lock", "Kermi EVU Lock", "mdi:lock", "lock")
+        self._mqtt_publish_binary_sensor_discovery("kermi_evu_lock", "Kermi EVU Lock", "mdi:lock", None)
         self._mqtt_publish_binary_sensor_discovery(
             "kermi_global_alarm",
             "Kermi Global Alarm",
@@ -512,26 +544,46 @@ class KermiBridge(MQTTMixin, hass.Hass):
         self.register_service("kermi_bridge/refresh", self._svc_refresh)
 
     async def _poll(self, kwargs: dict) -> None:
-        if not self._polling_active:
+        """Timer entry: skipped while a poll runs and during the pause after a rejected login."""
+        if self._poll_lock.locked():
             return
+        if self._auth_retry_at is not None and time.monotonic() < self._auth_retry_at:
+            return
+        await self._poll_once()
 
+    async def _poll_once(self) -> None:
+        async with self._poll_lock:
+            if not self._stopping:
+                await self._read_and_publish()
+
+    async def _read_and_publish(self) -> None:
         t0 = self._verifier.now()  # values read from here on are stale for any key written after this instant
         try:
             sensors = await self._client.read_sensors()
         except KermiAuthError as exc:
-            self.log(f"KermiBridge auth error — stopping poll: {exc}", level="ERROR")
-            self._mark_all_unavailable()
+            if self._stopping:
+                return
+            self._auth_failures += 1
+            pause_s = _AUTH_RETRY_FIRST_S if self._auth_failures == 1 else _AUTH_RETRY_S
+            self._auth_retry_at = time.monotonic() + pause_s
+            self.log(f"KermiBridge auth error — next try in {pause_s / 60:.0f} min: {exc}", level="ERROR")
+            self._clear_sensor_values()
             self._set_bridge_status("auth_error")
-            self.fire_event("kermi_bridge_auth_error", message=str(exc))
-            self._polling_active = False
+            if self._auth_failures == 1:
+                self.fire_event("kermi_bridge_auth_error", message=str(exc))
             return
         except (KermiConnectionError, TimeoutError) as exc:
+            if self._stopping:
+                return
+            self._auth_retry_at = None
             self._consecutive_failures += 1
             self.log(
                 f"KermiBridge connection error #{self._consecutive_failures}: {exc}",
                 level="WARNING",
             )
             self._set_bridge_status("unavailable")
+            if self._consecutive_failures >= self._max_failures:
+                self._clear_sensor_values()
             if self._consecutive_failures == self._max_failures:
                 self.fire_event(
                     "kermi_bridge_connection_error",
@@ -540,11 +592,18 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 )
             return
 
-        self._consecutive_failures = 0
         control = await self._read_control()
+        if self._stopping:
+            return  # "online" after terminate()'s "offline" would hide that the app is gone
+        self._consecutive_failures = 0
+        self._auth_failures = 0
+        self._auth_retry_at = None
         self._publish_sensors(sensors, t0)
         self._publish_control(control, t0)
         self._check_drift(sensors, control, t0)
+        snapshot = self._verifier.snapshot()
+        if snapshot["failures_24h"] != self._verify_failures:  # a failure left the 24 h window
+            self._publish_verify(snapshot)
         self._set_bridge_status("ok")
 
     def _set_bridge_status(self, state: str) -> None:
@@ -590,7 +649,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 continue
             try:
                 control[key] = norm(raw[dp_key])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
         return control
 
@@ -823,9 +882,14 @@ class KermiBridge(MQTTMixin, hass.Hass):
             else:
                 self.set_state(entity_id, state=mode.name, attributes={"mode_int": int(mode)})
 
-    def _mark_all_unavailable(self) -> None:
+    def _clear_sensor_values(self) -> None:
+        """The heat pump cannot be read: sensors show no value instead of the last one.
+
+        MQTT mode leaves the controls and the shared availability topic alone: commands must still arrive (and be
+        recorded as failed), and "offline" would also hide kermi_bridge_status."""
         if self._mqtt_enabled:
-            self._mqtt_publish_availability("offline")
+            for uid in [uid for uid, *_ in _SENSOR_DISCOVERY] + ["kermi_evu_lock", "kermi_global_alarm"]:
+                self._mqtt_set_sensor_raw(uid, "unavailable")
         else:
             for entity_id in _ALL_SENSOR_ENTITIES:
                 self.set_state(
@@ -844,7 +908,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
             return None
         try:
             return norm(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _verify_item(self, key: str, requested: Any, expected: Any, **kwargs: Any) -> VerifyItem:
@@ -858,6 +922,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         )
 
     def _publish_verify(self, snapshot: dict) -> None:
+        self._verify_failures = int(snapshot["failures_24h"])
         if not self._mqtt_enabled:
             return
         self._mqtt_set_sensor_raw("kermi_write_verify", str(int(snapshot["failures_24h"])))
@@ -894,13 +959,14 @@ class KermiBridge(MQTTMixin, hass.Hass):
 
     # ── MQTT command handlers ──────────────────────────────────────────────────
 
-    def _cmd_allowed(self, key: str, cooldown_s: float = 5.0) -> bool:
-        """Return True if enough time has passed since the same command was last sent."""
+    def _cmd_allowed(self, key: str, value: Any = None, cooldown_s: float = 5.0) -> bool:
+        """False only for a repeat: same value as the last accepted command for `key`, within the cooldown."""
         now = time.monotonic()
-        if now - self._last_cmd_ts.get(key, 0.0) < cooldown_s:
-            self.log(f"Command rate-limited (cooldown {cooldown_s}s): {key}", level="DEBUG")
+        last = self._last_cmd.get(key)
+        if last is not None and last[0] == value and now - last[1] < cooldown_s:
+            self.log(f"Command rate-limited (cooldown {cooldown_s}s): {key}={value}", level="DEBUG")
             return False
-        self._last_cmd_ts[key] = now
+        self._last_cmd[key] = (value, now)
         return True
 
     def _on_cmd_energy_mode(self, circuit: str, data: dict) -> None:
@@ -909,7 +975,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if mode is None:
             self.log(f"set_energy_mode via MQTT: unknown mode '{payload}'", level="ERROR")
             return
-        if not self._cmd_allowed(f"energy_mode_{circuit}:{payload}"):
+        if not self._cmd_allowed(f"energy_mode_{circuit}", mode):
             return
         asyncio.run_coroutine_threadsafe(self._do_set_energy_mode(mode, [circuit.upper()]), self._loop)
 
@@ -936,7 +1002,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if mode is None:
             self.log(f"set_wez_mode via MQTT: unknown mode '{payload}'", level="ERROR")
             return
-        if not self._cmd_allowed(f"wez_mode_{wez}:{payload}"):
+        if not self._cmd_allowed(f"wez_mode_{wez}", mode):
             return
         asyncio.run_coroutine_threadsafe(self._do_set_wez_mode(wez, mode), self._loop)
 
@@ -956,7 +1022,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if not (0 <= temp <= 85):
             self.log(f"set_dhw_setpoint: {temp} out of range [0–85]", level="ERROR")
             return
-        if not self._cmd_allowed(f"dhw_setpoint:{temp}"):
+        if not self._cmd_allowed("dhw_setpoint", temp):
             return
         asyncio.run_coroutine_threadsafe(self._do_set_dhw_setpoint(temp), self._loop)
 
@@ -983,17 +1049,18 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if not (0 <= temp <= 85):
             self.log(f"set_dhw_oneshot_setpoint: {temp} out of range [0–85]", level="ERROR")
             return
-        if not self._cmd_allowed(f"dhw_oneshot_setpoint:{temp}"):
+        if not self._cmd_allowed("dhw_oneshot_setpoint", temp):
             return
         asyncio.run_coroutine_threadsafe(self._do_set_dhw_oneshot_setpoint(temp), self._loop)
 
     async def _do_set_dhw_oneshot_setpoint(self, temp: float) -> None:
-        try:
-            await self._client.set_dhw_oneshot_setpoint(temp)
-            # Optimistic state update; the poll read-back overwrites it
-            self._mqtt_set_sensor("kermi_dhw_oneshot_setpoint", temp)
-        except KermiError as exc:
-            self.log(f"set_dhw_oneshot_setpoint failed: {exc}", level="ERROR")
+        async with self._oneshot_lock:
+            try:
+                await self._client.set_dhw_oneshot_setpoint(temp)
+                # Optimistic state update; the poll read-back overwrites it
+                self._mqtt_set_sensor("kermi_dhw_oneshot_setpoint", temp)
+            except KermiError as exc:
+                self.log(f"set_dhw_oneshot_setpoint failed: {exc}", level="ERROR")
 
     def _on_cmd_dhw_oneshot(self, data: dict) -> None:
         if not self._cmd_allowed("dhw_oneshot"):
@@ -1008,9 +1075,12 @@ class KermiBridge(MQTTMixin, hass.Hass):
 
     def _on_cmd_quiet_mode(self, data: dict) -> None:
         payload = str(data.get("payload", "")).upper()
-        if not self._cmd_allowed(f"quiet_mode:{payload}"):
+        enabled = _parse_bool(payload)
+        if enabled is None:
+            self.log(f"set_quiet_mode via MQTT: invalid payload '{payload}'", level="ERROR")
             return
-        enabled = payload == "ON"
+        if not self._cmd_allowed("quiet_mode", enabled):
+            return
         asyncio.run_coroutine_threadsafe(self._do_set_quiet_mode(enabled), self._loop)
 
     async def _do_set_quiet_mode(self, enabled: bool) -> None:
@@ -1027,8 +1097,6 @@ class KermiBridge(MQTTMixin, hass.Hass):
 
     def _on_cmd_heating_curve_shift(self, circuit: str, data: dict) -> None:
         payload = data.get("payload", "")
-        if not self._cmd_allowed(f"heating_curve_shift_{circuit}:{payload}"):
-            return
         try:
             shift = int(payload)
         except (TypeError, ValueError):
@@ -1037,18 +1105,14 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if not (-5 <= shift <= 5):
             self.log(f"set_heating_curve_shift: {shift} out of range [-5, 5]", level="ERROR")
             return
-        asyncio.run_coroutine_threadsafe(self._do_set_heating_curve_shift(shift, circuit), self._loop)
-
-    async def _do_set_heating_curve_shift(self, shift: int, circuits: str | list[str] | None) -> None:
-        """`circuits` may be one circuit name, a list, or None (client default MK1+MK2)."""
-        if isinstance(circuits, str):
-            circuits = [circuits]
-        keyed = circuits if circuits is not None else ["MK1", "MK2"]
-        if not self._valid_circuits("set_heating_curve_shift", keyed):
+        if not self._cmd_allowed(f"heating_curve_shift_{circuit}", shift):
             return
-        keyed = list(dict.fromkeys(c.upper() for c in keyed))  # the client is case-sensitive; dedupe keys
-        if circuits is not None:
-            circuits = keyed
+        asyncio.run_coroutine_threadsafe(self._do_set_heating_curve_shift(shift, [circuit]), self._loop)
+
+    async def _do_set_heating_curve_shift(self, shift: int, circuits: list[str]) -> None:
+        if not self._valid_circuits("set_heating_curve_shift", circuits):
+            return
+        circuits = list(dict.fromkeys(c.upper() for c in circuits))  # the client is case-sensitive; dedupe keys
         items = [
             self._verify_item(
                 f"heating_curve_shift_{c.lower()}",
@@ -1060,7 +1124,7 @@ class KermiBridge(MQTTMixin, hass.Hass):
                 on_written=lambda c=c: self._echo_number(f"kermi_heating_curve_shift_{c.lower()}", shift),
                 on_readback=lambda value, c=c: self._echo_number(f"kermi_heating_curve_shift_{c.lower()}", value),
             )
-            for c in keyed
+            for c in circuits
         ]
         await self._verifier.write_and_verify(
             items,
@@ -1070,9 +1134,23 @@ class KermiBridge(MQTTMixin, hass.Hass):
     def _on_cmd_refresh(self, data: dict) -> None:
         if not self._cmd_allowed("refresh", cooldown_s=10.0):
             return
-        asyncio.run_coroutine_threadsafe(self._poll({}), self._loop)
+        asyncio.run_coroutine_threadsafe(self._poll_once(), self._loop)
 
     # ── Legacy service handlers ────────────────────────────────────────────────
+
+    def _service_circuits(self, label: str, circuits: Any) -> list[str] | None:
+        """Circuits of a service call: one name or a list, default the configured ones; None = refused."""
+        if circuits is None:
+            return self._circuits
+        if isinstance(circuits, str):
+            circuits = [circuits] if circuits else []
+        if not isinstance(circuits, list | tuple) or not all(isinstance(c, str) for c in circuits):
+            self.log(f"{label}: circuits must be a name or a list of names, got {circuits!r}", level="ERROR")
+            return None
+        if not circuits:
+            self.log(f"{label}: circuits list is empty", level="ERROR")
+            return None
+        return list(circuits)
 
     async def _svc_set_energy_mode(self, namespace, domain, service, kwargs) -> None:
         mode_str = str(kwargs.get("mode", "NORMAL")).upper()
@@ -1080,11 +1158,8 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if mode is None:
             self.log(f"Unknown energy mode: '{mode_str}'", level="ERROR")
             return
-        circuits = kwargs.get("circuits")
+        circuits = self._service_circuits("set_energy_mode", kwargs.get("circuits"))
         if circuits is None:
-            circuits = self._circuits
-        elif len(circuits) == 0:
-            self.log("set_energy_mode: circuits list is empty", level="ERROR")
             return
         await self._do_set_energy_mode(mode, circuits)
 
@@ -1128,7 +1203,10 @@ class KermiBridge(MQTTMixin, hass.Hass):
             self.log(f"trigger_dhw_oneshot failed: {exc}", level="ERROR")
 
     async def _svc_set_quiet_mode(self, namespace, domain, service, kwargs) -> None:
-        enabled = bool(kwargs.get("enabled", True))
+        enabled = _parse_bool(kwargs.get("enabled", True))
+        if enabled is None:
+            self.log(f"set_quiet_mode: invalid enabled: {kwargs['enabled']!r}", level="ERROR")
+            return
         await self._do_set_quiet_mode(enabled)
 
     async def _svc_set_heating_curve_shift(self, namespace, domain, service, kwargs) -> None:
@@ -1146,9 +1224,8 @@ class KermiBridge(MQTTMixin, hass.Hass):
         if not (-5 <= shift <= 5):
             self.log(f"set_heating_curve_shift: {shift} out of range [-5, 5]", level="ERROR")
             return
-        circuits = kwargs.get("circuits")
-        if isinstance(circuits, list) and len(circuits) == 0:
-            self.log("set_heating_curve_shift: circuits list is empty", level="ERROR")
+        circuits = self._service_circuits("set_heating_curve_shift", kwargs.get("circuits"))
+        if circuits is None:
             return
         await self._do_set_heating_curve_shift(shift, circuits)
 
@@ -1165,9 +1242,10 @@ class KermiBridge(MQTTMixin, hass.Hass):
         await self._do_set_wez_mode(int(wez), mode)
 
     async def _svc_refresh(self, namespace, domain, service, kwargs) -> None:
-        await self._poll({})
+        await self._poll_once()
 
     async def terminate(self) -> None:
+        self._stopping = True
         if getattr(self, "_mqtt_enabled", False):
             self._mqtt_publish_availability("offline")
         if hasattr(self, "_verifier"):
