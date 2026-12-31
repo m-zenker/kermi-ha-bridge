@@ -7,7 +7,7 @@ Versions align with the kermi_bridge subsystem releases in `ha-energy-manager`.
 
 ## [Unreleased]
 
-## [0.15.0] — unreleased
+## [0.15.0] — 2026-12-31
 
 New installations work again without extra Python packages, a heat pump that does not know some datapoints no longer loses all its sensors, and every control write is checked on the device.
 
